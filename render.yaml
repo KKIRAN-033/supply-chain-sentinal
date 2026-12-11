@@ -1,17 +1,17 @@
 # ==============================================================================
-# Supply-Chain Sentinel — Render Deployment Blueprint
-# Deploy backend FastAPI service with persistent storage on Render.com
+# Supply-Chain Sentinel — Render Deployment Blueprint (Neon PostgreSQL)
+# Production persistence: Neon PostgreSQL
 # ==============================================================================
 services:
   - type: web
     name: sentinel-backend
     runtime: python
     region: oregon
-    plan: free
+    plan: starter
     branch: main
     buildCommand: cd backend && pip install --upgrade pip && pip install -r requirements.txt
     startCommand: cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT --workers 2
-    healthCheckPath: /health/live
+    healthCheckPath: /health/ready
     autoDeploy: true
     envVars:
       - key: PYTHON_VERSION
@@ -23,20 +23,36 @@ services:
       - key: SCS_LOG_LEVEL
         value: INFO
       - key: SCS_DATABASE_URL
-        value: sqlite:///./data/sentinel.db
+        sync: false
+      - key: SCS_ALLOW_PUBLIC_BOOTSTRAP
+        value: false
+      - key: SCS_SECRET_KEY
+        sync: false
+      - key: SCS_BOOTSTRAP_TOKEN
+        sync: false
+      - key: SCS_WEBHOOK_SECRET
+        sync: false
+      - key: SCS_CORS_ORIGINS
+        sync: false
+      - key: SCS_TRUSTED_HOSTS
+        sync: false
+      - key: SCS_TRUST_PROXY_HEADERS
+        value: true
+      - key: SCS_RETAIN_RAW_SBOM
+        value: false
+      - key: SCS_ENABLE_BACKGROUND_WORKER
+        value: true
+      - key: SCS_SCAN_JOB_LEASE_SECONDS
+        value: 300
+      - key: SCS_SCAN_JOB_HEARTBEAT_SECONDS
+        value: 60
       - key: SCS_ENABLE_RATE_LIMITING
         value: true
       - key: SCS_RATE_LIMIT_PER_MINUTE
-        value: 1200
+        value: 180
       - key: SCS_SCAN_RATE_LIMIT_PER_MINUTE
-        value: 300
+        value: 25
       - key: SCS_ENABLE_OSV
         value: true
       - key: SCS_OSV_TIMEOUT_SECONDS
         value: 2.0
-    # Note: Render Free tier does not support persistent disks.
-    # To attach a persistent disk, upgrade service plan to 'starter' and uncomment below:
-    # disk:
-    #   name: sentinel-data
-    #   mountPath: /var/data
-    #   sizeGB: 1

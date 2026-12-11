@@ -86,6 +86,9 @@ function AppLayout() {
       return null;
     }
   });
+  const [authValidating, setAuthValidating] = useState<boolean>(() =>
+    Boolean(localStorage.getItem('sentinel_auth_token'))
+  );
 
   const [projects, setProjects] = useState<any[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string>('');
@@ -102,6 +105,34 @@ function AppLayout() {
     localStorage.removeItem('sentinel_user');
     setCurrentUser(null);
   };
+
+  useEffect(() => {
+    const token = localStorage.getItem('sentinel_auth_token');
+    if (!token) {
+      setAuthValidating(false);
+      return;
+    }
+    api
+      .getMe()
+      .then((user) => {
+        setCurrentUser(user);
+        localStorage.setItem('sentinel_user', JSON.stringify(user));
+      })
+      .catch(() => {
+        localStorage.removeItem('sentinel_auth_token');
+        localStorage.removeItem('sentinel_user');
+        setCurrentUser(null);
+      })
+      .finally(() => setAuthValidating(false));
+  }, []);
+
+  useEffect(() => {
+    const handleAuthExpired = () => {
+      setCurrentUser(null);
+    };
+    window.addEventListener('sentinel:auth-expired', handleAuthExpired);
+    return () => window.removeEventListener('sentinel:auth-expired', handleAuthExpired);
+  }, []);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -150,6 +181,14 @@ function AppLayout() {
     window.addEventListener('open-ai-analyst', handleOpenAI);
     return () => window.removeEventListener('open-ai-analyst', handleOpenAI);
   }, [currentUser, activeProjectId]);
+
+  if (authValidating) {
+    return (
+      <div className="min-h-screen bg-sentinel-bg flex items-center justify-center">
+        <div className="animate-spin w-8 h-8 border-2 border-sentinel-accent border-t-transparent rounded-full" />
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return <LoginPage onLoginSuccess={(u) => setCurrentUser(u)} />;
@@ -231,7 +270,7 @@ function AppLayout() {
             <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
             <span className="text-[11px] font-medium">Deterministic Core</span>
           </div>
-          <span className="text-[10px] font-mono text-gray-500">v1.2 SaaS</span>
+          <span className="text-[10px] font-mono text-gray-500">v1.6.0</span>
         </div>
       </aside>
 

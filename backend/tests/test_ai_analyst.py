@@ -1,36 +1,26 @@
-"""Comprehensive Tests for AI Security Analyst & Remediation Assistant.
-
-Validates:
-1. Deterministic authority & zero hallucinations (AI never invents versions or alters scores).
-2. Ecosystem-specific remediation commands (pip vs npm).
-3. PyMongo regression test (unfixed CVE handled safely with status PENDING RE-SCAN).
-4. All finding categories (Vulnerability, Behavioral, Typosquatting, Health).
-5. Multi-finding prioritization ("What should I fix first?").
-6. Policy explanation & build block decisions.
-7. Suggested questions API and audit log recording.
-"""
-import sys
+"""Comprehensive Tests for AI Security Analyst & Remediation Assistant."""
+import json
 import os
+import sys
+
 import pytest
 from starlette.testclient import TestClient
 
-# Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from main import app
-from app.engine.ai.providers import get_ai_provider, DeterministicAnalystProvider
+from app.db.base import SessionLocal
+from app.db.models import AuditLog, Component, Dependency, Finding, Project, RiskHistory, Scan, ScanJob
 from app.engine.ai.analyst import AISecurityAnalyst
+from app.engine.ai.providers import DeterministicAnalystProvider, get_ai_provider
 
 SecurityContext = dict
 
 
-# ==============================================================================
-# UNIT TESTS: AI Providers & Analyst Invariants
-# ==============================================================================
-
 def test_ai_provider_fallback_to_deterministic(monkeypatch):
     """Verify that when local LLM is offline, system safely falls back to DeterministicAnalystProvider."""
     from app.engine.ai.providers import OllamaProvider
+
     monkeypatch.setattr(OllamaProvider, "is_available", lambda self: False)
     provider = get_ai_provider()
     assert isinstance(provider, DeterministicAnalystProvider)
@@ -90,17 +80,15 @@ def test_multi_finding_prioritization_ranking():
     analyst = AISecurityAnalyst()
     res = analyst.analyze(ctx, question="What should I fix first?", mode="prioritize")
 
-    # Invariant: Must return all 15 structured schema keys
     expected_keys = [
         "answer", "what_happened", "why_it_matters", "evidence", "risk_impact",
         "recommended_solution", "compatibility_risks", "tests", "verification",
         "uncertainty", "next_action", "confidence", "provider", "status_label",
-        "verification_status"
+        "verification_status",
     ]
     for key in expected_keys:
         assert key in res, f"Missing key '{key}' in AI analyst response"
 
-    # Must prioritize python-jose (CRITICAL, score 95.0)
     assert "python-jose" in res["answer"]
     assert res["status_label"] == "DETERMINISTIC RESULT + AI REMEDIATION GUIDANCE"
     assert res["verification_status"] == "PENDING RE-SCAN"
@@ -126,13 +114,13 @@ def test_pymongo_regression_and_fixed_version_integrity():
             "evidence": {
                 "version": "4.8.0",
                 "affected_versions": ["<=4.8.0"],
-                "fixed_versions": [],  # NO verified fixed version declared
+                "fixed_versions": [],
             },
         },
         component={"name": "pymongo", "version": "4.8.0", "purl": "pkg:pypi/pymongo@4.8.0"},
         vulnerability={
             "id": "CVE-2026-96749",
-            "fixed_versions": [],  # Empty
+            "fixed_versions": [],
             "description": "Integer overflow in BSON document encoding",
         },
     )
@@ -141,13 +129,11 @@ def test_pymongo_regression_and_fixed_version_integrity():
     res = analyst.analyze(ctx, question="How do I fix this pymongo vulnerability?", mode="remediate")
 
     sol = res["recommended_solution"]
-    # Invariant: AI must NOT hallucinate or invent a fixed version
     assert sol["target_version"] is None
     assert sol["action"] == "investigate_mitigation"
-    assert sol["commands"] == []  # No premature pip install command
+    assert sol["commands"] == []
     assert "No verified fixed version is declared" in sol["steps"][0]
 
-    # Invariant: Status label and verification
     assert res["status_label"] == "DETERMINISTIC RESULT + AI REMEDIATION GUIDANCE"
     assert res["verification_status"] == "PENDING RE-SCAN"
     assert "No verified fixed version is available" in res["uncertainty"][1]
@@ -186,13 +172,11 @@ def test_npm_ecosystem_remediation_commands():
     assert sol["action"] == "upgrade"
     assert "package.json" in sol["files"]
     assert "package-lock.json" in sol["files"]
-    # Invariant: Must use npm syntax, NOT pip
     assert sol["commands"] == ["npm install express@4.19.2"]
 
 
 def test_behavioral_and_typosquatting_categories():
     """Verify non-CVE findings (behavioral, typosquatting) have category-aware explanations."""
-    # 1. Typosquatting
     typo_ctx = SecurityContext(
         project={"id": "prj_1", "name": "Web", "environment": "staging"},
         scan={"id": "scn_1", "input_format": "package_json"},
@@ -213,7 +197,6 @@ def test_behavioral_and_typosquatting_categories():
     res_typo = analyst.analyze(typo_ctx, mode="explain")
     assert "typosquatting" in res_typo["why_it_matters"].lower()
 
-    # 2. Behavioral
     behav_ctx = SecurityContext(
         project={"id": "prj_2", "name": "Backend", "environment": "production"},
         scan={"id": "scn_2", "input_format": "package_json"},
@@ -254,72 +237,100 @@ def test_policy_build_block_explanation():
     assert "remediate_policy_violations" in res["recommended_solution"]["action"]
 
 
-# ==============================================================================
-# INTEGRATION TESTS: HTTP API Endpoints
-# ==============================================================================
+def _cleanup_test_project(proj_id: str) -> None:
+    db = SessionLocal()
+    try:
+        for s in db.query(Scan).filter(Scan.project_id == proj_id).all():
+            db.query(ScanJob).filter(ScanJob.scan_id == s.id).delete()
+            db.query(Finding).filter(Finding.scan_id == s.id).delete()
+            db.query(Component).filter(Component.scan_id == s.id).delete()
+            db.query(Dependency).filter(Dependency.scan_id == s.id).delete()
+            db.query(RiskHistory).filter(RiskHistory.scan_id == s.id).delete()
+            db.query(Scan).filter(Scan.id == s.id).delete()
+        db.query(RiskHistory).filter(RiskHistory.project_id == proj_id).delete()
+        db.query(AuditLog).filter(AuditLog.resource_id == proj_id).delete()
+        db.query(Project).filter(Project.id == proj_id).delete()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
-def test_api_suggested_questions_endpoint():
+
+def test_api_suggested_questions_endpoint(admin_headers):
     """Verify /api/v1/ai/suggested-questions returns contextual questions."""
     client = TestClient(app)
 
-    # First fetch an existing project ID from the DB
-    prjs_res = client.get("/api/v1/projects")
-    assert prjs_res.status_code == 200
-    prjs = prjs_res.json()
-    if not prjs:
-        pytest.skip("No projects available in database for API test")
+    create_res = client.post(
+        "/api/v1/projects",
+        json={"name": "ai-questions-proj", "environment": "production"},
+        headers=admin_headers,
+    )
+    assert create_res.status_code == 201
+    project_id = create_res.json()["id"]
 
-    project_id = prjs[0]["id"]
+    try:
+        res = client.get(f"/api/v1/ai/suggested-questions?project_id={project_id}", headers=admin_headers)
+        assert res.status_code == 200
+        questions = res.json()
+        assert isinstance(questions, list)
+        assert len(questions) >= 5
+        ids = [q["id"] for q in questions]
+        assert "why_score" in ids
+        assert "what_first" in ids
 
-    # 1. Project-level questions
-    res = client.get(f"/api/v1/ai/suggested-questions?project_id={project_id}")
-    assert res.status_code == 200
-    questions = res.json()
-    assert isinstance(questions, list)
-    assert len(questions) >= 5
-    ids = [q["id"] for q in questions]
-    assert "why_score" in ids
-    assert "what_first" in ids
-
-    # 2. Finding-level questions
-    res_fnd = client.get(f"/api/v1/ai/suggested-questions?project_id={project_id}&finding_id=fnd_fake")
-    assert res_fnd.status_code == 200
-    f_questions = res_fnd.json()
-    f_ids = [q["id"] for q in f_questions]
-    assert "explain" in f_ids
-    assert "solution" in f_ids
-    assert "safe_upgrade" in f_ids
+        res_fnd = client.get(
+            f"/api/v1/ai/suggested-questions?project_id={project_id}&finding_id=fnd_fake",
+            headers=admin_headers,
+        )
+        assert res_fnd.status_code == 200
+        f_ids = [q["id"] for q in res_fnd.json()]
+        assert "explain" in f_ids
+        assert "solution" in f_ids
+        assert "safe_upgrade" in f_ids
+    finally:
+        _cleanup_test_project(project_id)
 
 
-def test_api_analyze_endpoint_and_audit_logging():
+def test_api_analyze_endpoint_and_audit_logging(admin_headers):
     """Verify POST /api/v1/ai/analyze returns grounded result and creates audit event."""
     client = TestClient(app)
 
-    prjs_res = client.get("/api/v1/projects")
-    prjs = prjs_res.json()
-    if not prjs:
-        pytest.skip("No projects available in database for API test")
+    create_res = client.post(
+        "/api/v1/projects",
+        json={"name": "ai-analyze-proj", "environment": "production"},
+        headers=admin_headers,
+    )
+    assert create_res.status_code == 201
+    project_id = create_res.json()["id"]
 
-    project_id = prjs[0]["id"]
+    try:
+        scan_res = client.post(
+            f"/api/v1/projects/{project_id}/scans",
+            json={"raw_content": json.dumps({"name": "ai-app", "dependencies": {"lodash": "4.17.20"}})},
+            headers=admin_headers,
+        )
+        assert scan_res.status_code == 202
 
-    payload = {
-        "project_id": project_id,
-        "question": "What is the primary risk driver in this project?",
-        "mode": "risk",
-    }
+        payload = {
+            "project_id": project_id,
+            "question": "What is the primary risk driver in this project?",
+            "mode": "risk",
+        }
+        res = client.post("/api/v1/ai/analyze", json=payload, headers=admin_headers)
+        assert res.status_code == 200
+        data = res.json()
 
-    res = client.post("/api/v1/ai/analyze", json=payload)
-    assert res.status_code == 200
-    data = res.json()
+        assert "answer" in data
+        assert "recommended_solution" in data
+        assert data["status_label"] == "DETERMINISTIC RESULT + AI REMEDIATION GUIDANCE"
+        assert data["verification_status"] == "PENDING RE-SCAN"
 
-    assert "answer" in data
-    assert "recommended_solution" in data
-    assert data["status_label"] == "DETERMINISTIC RESULT + AI REMEDIATION GUIDANCE"
-    assert data["verification_status"] == "PENDING RE-SCAN"
-
-    # Verify audit log was recorded
-    audit_res = client.get("/api/v1/audit-logs?limit=5")
-    assert audit_res.status_code == 200
-    logs = audit_res.json()
-    ai_actions = [log for log in logs if log["action"] == "ai_analyst_consulted"]
-    assert len(ai_actions) > 0, "Expected ai_analyst_consulted audit log entry"
+        audit_res = client.get(f"/api/v1/audit-logs?project_id={project_id}&limit=10", headers=admin_headers)
+        assert audit_res.status_code == 200
+        logs = audit_res.json()
+        ai_actions = [log for log in logs if log["action"] == "ai_analyst_consulted"]
+        assert len(ai_actions) > 0
+    finally:
+        _cleanup_test_project(project_id)

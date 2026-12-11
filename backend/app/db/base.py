@@ -1,36 +1,65 @@
-from sqlalchemy import create_engine, event
+"""SQLAlchemy engine, session factory, and cross-dialect schema initialization."""
+import logging
+import os
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.sql.schema import UniqueConstraint
 
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
     pass
 
 
-# Ensure directory exists for SQLite
-import os
-db_path = settings.DATABASE_URL.replace("sqlite:///", "")
-os.makedirs(os.path.dirname(db_path) if os.path.dirname(db_path) else ".", exist_ok=True)
+def _is_sqlite_url(url: str) -> bool:
+    return (url or "").lower().startswith("sqlite")
 
-engine = create_engine(
-    settings.DATABASE_URL,
-    connect_args={"check_same_thread": False} if "sqlite" in settings.DATABASE_URL else {},
-    echo=settings.DEBUG,
-)
+
+def build_engine(database_url: str) -> Engine:
+    """Create a SQLAlchemy engine configured for SQLite or PostgreSQL."""
+    is_sqlite = _is_sqlite_url(database_url)
+    if is_sqlite and ":memory:" not in database_url:
+        db_path = database_url.replace("sqlite:///", "", 1)
+        db_dir = os.path.dirname(db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+
+    kwargs: dict = {"echo": settings.DEBUG, "pool_pre_ping": True}
+    if is_sqlite:
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 15}
+    else:
+        kwargs["pool_size"] = 10
+        kwargs["max_overflow"] = 20
+
+    return create_engine(database_url, **kwargs)
+
+
+engine = build_engine(settings.DATABASE_URL)
 
 
 @event.listens_for(Engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
-    """Enforce foreign key constraints and production WAL mode on SQLite."""
-    if "sqlite" in settings.DATABASE_URL:
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.execute("PRAGMA busy_timeout=10000")
-        cursor.close()
+    """Enforce foreign key constraints and WAL mode on SQLite connections."""
+    try:
+        module_name = type(dbapi_connection).__module__
+    except Exception:
+        module_name = ""
+    if "sqlite" in module_name:
+        if hasattr(dbapi_connection, "cursor"):
+            try:
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute("PRAGMA busy_timeout=15000")
+                cursor.close()
+            except Exception:
+                pass
 
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -45,31 +74,284 @@ def get_db() -> Session:
         db.close()
 
 
-def init_db():
-    """Create all tables and perform lightweight migrations. Safe to call multiple times."""
-    from app.db import models  # noqa: F401 - ensure models are registered on Base.metadata
-    Base.metadata.create_all(bind=engine)
-    if "sqlite" in settings.DATABASE_URL:
+def _ensure_column(target_engine: Engine, table: str, column: str, ddl_type: str) -> None:
+    """Add a nullable column to an existing table if absent (SQLite & PostgreSQL safe)."""
+    inspector = inspect(target_engine)
+    if table not in inspector.get_table_names():
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns(table)}
+    if column not in existing_cols:
+        with target_engine.begin() as conn:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
+        logger.info(f"Migrated schema: added column {table}.{column}")
+
+
+def init_db(target_engine: Engine = None):
+    """Create all tables and perform portable incremental & FK-consistent migrations."""
+    active_engine = target_engine or engine
+    from app.db import models  # noqa: F401 - register ORM models on Base.metadata
+
+    Base.metadata.create_all(bind=active_engine)
+
+    # Portable additive column migrations for existing databases
+    is_pg = active_engine.dialect.name == "postgresql"
+    json_type = "JSONB" if is_pg else "JSON"
+    bool_type = "BOOLEAN" if is_pg else "BOOLEAN"
+
+    _ensure_column(active_engine, "projects", "owner_id", "VARCHAR REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(active_engine, "scans", "created_by", "VARCHAR REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(active_engine, "scans", "spec_version", "VARCHAR")
+    _ensure_column(active_engine, "scans", "serial_number", "VARCHAR")
+    _ensure_column(active_engine, "scans", "provenance", json_type)
+    _ensure_column(active_engine, "scans", "raw_content_deleted", f"{bool_type} DEFAULT FALSE")
+    _ensure_column(active_engine, "scan_jobs", "lease_generation", "INTEGER NOT NULL DEFAULT 0")
+
+    reconciliation_log = _reconcile_foreign_key_consistency(active_engine)
+    if not is_pg:
+        _migrate_sqlite_missing_foreign_keys(active_engine)
+    else:
+        _ensure_postgres_unique_indexes(active_engine)
+    return reconciliation_log
+
+
+def _reconcile_foreign_key_consistency(target_engine: Engine) -> list[dict]:
+    """Inspect all ORM FK relationships, reconcile nullable dangling refs with logging, and fail on invalid orphans."""
+    inspector = inspect(target_engine)
+    existing_tables = set(inspector.get_table_names())
+    reconciled: list[dict] = []
+
+    with target_engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if table.name not in existing_tables:
+                continue
+            existing_cols = {c["name"] for c in inspector.get_columns(table.name)}
+            for fk in table.foreign_keys:
+                col_name = fk.parent.name
+                ref_table = fk.column.table.name
+                ref_col = fk.column.name
+                if col_name not in existing_cols or ref_table not in existing_tables:
+                    continue
+
+                dangling_rows = conn.execute(
+                    text(
+                        f'SELECT rowid AS _rid, "{col_name}" AS _bad_val '
+                        f'FROM "{table.name}" '
+                        f'WHERE "{col_name}" IS NOT NULL '
+                        f'AND "{col_name}" NOT IN (SELECT "{ref_col}" FROM "{ref_table}")'
+                    )
+                    if target_engine.dialect.name == "sqlite"
+                    else text(
+                        f'SELECT "{col_name}" AS _bad_val '
+                        f'FROM "{table.name}" '
+                        f'WHERE "{col_name}" IS NOT NULL '
+                        f'AND "{col_name}" NOT IN (SELECT "{ref_col}" FROM "{ref_table}")'
+                    )
+                ).fetchall()
+
+                if not dangling_rows:
+                    continue
+
+                sample_vals = [str(r[-1]) for r in dangling_rows[:5]]
+                is_nullable = bool(fk.parent.nullable)
+                if is_nullable:
+                    logger.warning(
+                        "FK reconciliation: setting %d dangling nullable reference(s) in %s.%s "
+                        "(missing in %s.%s, sample=%s) to NULL.",
+                        len(dangling_rows),
+                        table.name,
+                        col_name,
+                        ref_table,
+                        ref_col,
+                        sample_vals,
+                    )
+                    conn.execute(
+                        text(
+                            f'UPDATE "{table.name}" SET "{col_name}" = NULL '
+                            f'WHERE "{col_name}" IS NOT NULL '
+                            f'AND "{col_name}" NOT IN (SELECT "{ref_col}" FROM "{ref_table}")'
+                        )
+                    )
+                    reconciled.append(
+                        {
+                            "table": table.name,
+                            "column": col_name,
+                            "action": "set_null",
+                            "count": len(dangling_rows),
+                            "sample": sample_vals,
+                        }
+                    )
+                else:
+                    logger.error(
+                        "FK integrity error: %d non-nullable row(s) in %s.%s reference missing %s.%s (sample=%s).",
+                        len(dangling_rows),
+                        table.name,
+                        col_name,
+                        ref_table,
+                        ref_col,
+                        sample_vals,
+                    )
+                    raise RuntimeError(
+                        f"Cannot migrate {table.name}.{col_name}: {len(dangling_rows)} orphaned record(s) "
+                        f"reference missing {ref_table}.{ref_col} (sample={sample_vals})"
+                    )
+    return reconciled
+
+
+def _expected_table_fks(table) -> set[tuple[str, str, str, str]]:
+    return {
+        (fk.parent.name, fk.column.table.name, fk.column.name, (fk.ondelete or "NO ACTION").upper())
+        for fk in table.foreign_keys
+    }
+
+
+def _expected_unique_col_sets(table) -> list[tuple[str, ...]]:
+    sets = []
+    for c in table.constraints:
+        if isinstance(c, UniqueConstraint):
+            sets.append(tuple(col.name for col in c.columns))
+    for col in table.columns:
+        if col.unique and not col.primary_key:
+            sets.append((col.name,))
+    return sets
+
+
+def _sqlite_table_needs_rebuild(cursor, table) -> bool:
+    actual_fks = {
+        (row[3], row[2], row[4], (row[6] or "NO ACTION").upper())
+        for row in cursor.execute(f'PRAGMA foreign_key_list("{table.name}")').fetchall()
+    }
+    if actual_fks != _expected_table_fks(table):
+        return True
+
+    expected_uniques = _expected_unique_col_sets(table)
+    if expected_uniques:
+        actual_unique_sets = set()
+        for idx_row in cursor.execute(f'PRAGMA index_list("{table.name}")').fetchall():
+            # idx_row: (seq, name, unique, origin, partial)
+            if idx_row[2]:
+                cols = tuple(
+                    info_row[2]
+                    for info_row in cursor.execute(f'PRAGMA index_info("{idx_row[1]}")').fetchall()
+                )
+                actual_unique_sets.add(cols)
+        for req_cols in expected_uniques:
+            if req_cols not in actual_unique_sets:
+                return True
+    return False
+
+
+def _migrate_sqlite_missing_foreign_keys(target_engine: Engine) -> list[str]:
+    """Safely rebuild legacy SQLite tables lacking expected FK constraints or unique indexes."""
+    raw_conn = target_engine.raw_connection()
+    rebuilt_tables: list[str] = []
+    try:
+        # Must end any implicit transaction before changing PRAGMA foreign_keys
+        raw_conn.commit()
+        cursor = raw_conn.cursor()
         try:
-            with engine.connect() as conn:
-                cursor = conn.connection.cursor()
-                cursor.execute("PRAGMA table_info(scans)")
-                cols = [row[1] for row in cursor.fetchall()]
-                if "spec_version" not in cols:
-                    cursor.execute("ALTER TABLE scans ADD COLUMN spec_version VARCHAR")
-                if "serial_number" not in cols:
-                    cursor.execute("ALTER TABLE scans ADD COLUMN serial_number VARCHAR")
-                if "provenance" not in cols:
-                    cursor.execute("ALTER TABLE scans ADD COLUMN provenance JSON")
-                conn.connection.commit()
-                cursor.close()
-        except Exception:
-            pass
+            existing_tables = {
+                row[0]
+                for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            targets = [
+                t for t in Base.metadata.sorted_tables
+                if t.name in existing_tables and _sqlite_table_needs_rebuild(cursor, t)
+            ]
+
+            if targets:
+                logger.info(
+                    "SQLite schema migration: rebuilding %d table(s) to enforce foreign keys & constraints: %s",
+                    len(targets),
+                    [t.name for t in targets],
+                )
+                cursor.execute("PRAGMA foreign_keys=OFF")
+                cursor.execute("PRAGMA legacy_alter_table=ON")
+                cursor.execute("BEGIN")
+                try:
+                    for table in targets:
+                        legacy_name = f"__legacy_{table.name}"
+                        cursor.execute(f'DROP TABLE IF EXISTS "{legacy_name}"')
+                        orig_count = cursor.execute(f'SELECT COUNT(*) FROM "{table.name}"').fetchone()[0]
+                        legacy_cols = [
+                            r[1] for r in cursor.execute(f'PRAGMA table_info("{table.name}")').fetchall()
+                        ]
+                        existing_idx_rows = cursor.execute(
+                            "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+                            (table.name,),
+                        ).fetchall()
+
+                        cursor.execute(f'ALTER TABLE "{table.name}" RENAME TO "{legacy_name}"')
+                        for idx_name, _ in existing_idx_rows:
+                            cursor.execute(f'DROP INDEX IF EXISTS "{idx_name}"')
+
+                        create_table_sql = str(CreateTable(table).compile(target_engine))
+                        cursor.execute(create_table_sql)
+                        for idx in table.indexes:
+                            create_idx_sql = str(CreateIndex(idx).compile(target_engine))
+                            cursor.execute(create_idx_sql)
+
+                        common_cols = [c.name for c in table.columns if c.name in legacy_cols]
+                        if common_cols:
+                            col_list = ", ".join(f'"{c}"' for c in common_cols)
+                            cursor.execute(
+                                f'INSERT INTO "{table.name}" ({col_list}) SELECT {col_list} FROM "{legacy_name}"'
+                            )
+
+                        migrated_count = cursor.execute(f'SELECT COUNT(*) FROM "{table.name}"').fetchone()[0]
+                        if migrated_count != orig_count:
+                            raise RuntimeError(
+                                f"Table rebuild count mismatch on {table.name}: before={orig_count}, after={migrated_count}"
+                            )
+
+                        # Preserve any custom non-ORM indexes
+                        orm_idx_names = {idx.name for idx in table.indexes}
+                        for idx_name, idx_sql in existing_idx_rows:
+                            if idx_name not in orm_idx_names and idx_sql:
+                                cursor.execute(idx_sql)
+
+                        cursor.execute(f'DROP TABLE "{legacy_name}"')
+                        rebuilt_tables.append(table.name)
+
+                    raw_conn.commit()
+                except Exception:
+                    raw_conn.rollback()
+                    raise
+                finally:
+                    cursor.execute("PRAGMA legacy_alter_table=OFF")
+                    cursor.execute("PRAGMA foreign_keys=ON")
+
+            violations = cursor.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(f"Foreign key integrity check failed after migration: {violations[:5]}")
+
+            # Verify PRAGMA foreign_key_list matches all expected constraints
+            for table in Base.metadata.sorted_tables:
+                if table.name in existing_tables and _expected_table_fks(table):
+                    actual = {
+                        (r[3], r[2], r[4], (r[6] or "NO ACTION").upper())
+                        for r in cursor.execute(f'PRAGMA foreign_key_list("{table.name}")').fetchall()
+                    }
+                    expected = _expected_table_fks(table)
+                    if actual != expected:
+                        raise RuntimeError(
+                            f"Post-migration FK verification failed on {table.name}: "
+                            f"expected={sorted(expected)}, actual={sorted(actual)}"
+                        )
+        finally:
+            cursor.close()
+    finally:
+        raw_conn.close()
+    return rebuilt_tables
 
 
-# Auto-initialize database schema on module load
-try:
-    init_db()
-except Exception:
-    pass
-
+def _ensure_postgres_unique_indexes(target_engine: Engine) -> None:
+    """Ensure idempotent unique indexes exist on PostgreSQL upgrades."""
+    with target_engine.begin() as conn:
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_components_scan_purl ON components (scan_id, purl)"))
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_dependencies_scan_edge "
+                "ON dependencies (scan_id, parent_purl, child_purl)"
+            )
+        )
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_risk_history_scan ON risk_history (scan_id)"))

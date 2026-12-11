@@ -8,5 +8,7 @@ python-multipart==0.0.31
 httpx==0.25.2
 networkx==3.2.1
 python-Levenshtein==0.23.0
+argon2-cffi==23.1.0
+psycopg2-binary==2.9.9
 pytest==9.0.3
 pytest-asyncio==1.4.0
