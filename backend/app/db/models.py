@@ -1,11 +1,20 @@
 """SQLAlchemy ORM models for Supply-Chain Sentinel."""
-from datetime import datetime
 from sqlalchemy import (
-    Column, String, Integer, Float, Text, DateTime, Boolean, ForeignKey, JSON
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
-from app.db.base import Base
+
 from app.core.security import utc_now
+from app.db.base import Base
 
 
 class Organization(Base):
@@ -17,13 +26,88 @@ class Organization(Base):
 
     projects = relationship("Project", back_populates="organization", cascade="all, delete-orphan")
     audit_logs = relationship("AuditLog", back_populates="organization")
+    users = relationship("User", back_populates="organization", cascade="all, delete-orphan")
+    api_keys = relationship("ApiKey", back_populates="organization", cascade="all, delete-orphan")
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(String, primary_key=True)
+    organization_id = Column(String, ForeignKey("organizations.id"), nullable=False, index=True)
+    username = Column(String, unique=True, index=True, nullable=False)
+    name = Column(String, nullable=False)
+    role = Column(String, nullable=False, default="analyst")  # admin, analyst, viewer
+    password_hash = Column(Text, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now)
+    last_login_at = Column(DateTime, nullable=True)
+
+    organization = relationship("Organization", back_populates="users")
+    sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
+
+
+class BootstrapRecord(Base):
+    """Singleton database guard ensuring initial admin bootstrap is strictly one-time and race-safe."""
+    __tablename__ = "bootstrap_records"
+
+    key = Column(String, primary_key=True)  # e.g. "initial_admin"
+    admin_user_id = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    provisioned_via = Column(String, nullable=False)  # env, token, dev_public
+    created_at = Column(DateTime, default=utc_now)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id = Column(String, primary_key=True)
+    user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String, unique=True, index=True, nullable=False)
+    ip_address = Column(String, nullable=True)
+    user_agent = Column(String, nullable=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    user = relationship("User", back_populates="sessions")
+
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+
+    id = Column(String, primary_key=True)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_by = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    name = Column(String, nullable=False)
+    key_prefix = Column(String, nullable=False)
+    key_hash = Column(String, unique=True, index=True, nullable=False)
+    role = Column(String, nullable=False, default="analyst")
+    is_active = Column(Boolean, default=True, nullable=False)
+    expires_at = Column(DateTime, nullable=True)
+    last_used_at = Column(DateTime, nullable=True)
+    revoked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+
+    organization = relationship("Organization", back_populates="api_keys")
+
+
+class LoginAttempt(Base):
+    __tablename__ = "login_attempts"
+
+    id = Column(String, primary_key=True)
+    ip_address = Column(String, index=True, nullable=False)
+    username = Column(String, index=True, nullable=True)
+    succeeded = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=utc_now, index=True)
 
 
 class Project(Base):
     __tablename__ = "projects"
 
     id = Column(String, primary_key=True)
-    organization_id = Column(String, ForeignKey("organizations.id"), nullable=False)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    owner_id = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     name = Column(String, nullable=False)
     repo_url = Column(String, nullable=True)
     environment = Column(String, default="production")
@@ -40,8 +124,9 @@ class Scan(Base):
     __tablename__ = "scans"
 
     id = Column(String, primary_key=True)
-    project_id = Column(String, ForeignKey("projects.id"), nullable=False)
-    status = Column(String, default="PENDING")
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_by = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String, default="PENDING", index=True)
     input_format = Column(String, nullable=True)
     input_ecosystem = Column(String, nullable=True)
     source = Column(String, default="upload")
@@ -61,6 +146,7 @@ class Scan(Base):
     serial_number = Column(String, nullable=True)
     provenance = Column(JSON, nullable=True)
     metrics_breakdown = Column(JSON, nullable=True)
+    raw_content_deleted = Column(Boolean, default=False)
     created_at = Column(DateTime, default=utc_now)
     completed_at = Column(DateTime, nullable=True)
 
@@ -68,13 +154,37 @@ class Scan(Base):
     components = relationship("Component", back_populates="scan", cascade="all, delete-orphan")
     dependencies = relationship("Dependency", back_populates="scan", cascade="all, delete-orphan")
     findings = relationship("Finding", back_populates="scan", cascade="all, delete-orphan")
+    job = relationship("ScanJob", back_populates="scan", uselist=False, cascade="all, delete-orphan")
+
+
+class ScanJob(Base):
+    __tablename__ = "scan_jobs"
+
+    id = Column(String, primary_key=True)
+    scan_id = Column(String, ForeignKey("scans.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    status = Column(String, nullable=False, default="QUEUED", index=True)  # QUEUED, RUNNING, COMPLETED, FAILED
+    raw_content = Column(Text, nullable=False, default="")
+    attempts = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=3)
+    lease_generation = Column(Integer, nullable=False, default=0)
+    locked_by = Column(String, nullable=True)
+    locked_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utc_now)
+    updated_at = Column(DateTime, default=utc_now)
+
+    scan = relationship("Scan", back_populates="job")
 
 
 class Component(Base):
     __tablename__ = "components"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "purl", name="uq_components_scan_purl"),
+    )
 
     id = Column(String, primary_key=True)
-    scan_id = Column(String, ForeignKey("scans.id"), nullable=False)
+    scan_id = Column(String, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True)
     purl = Column(String, nullable=False)
     name = Column(String, nullable=False)
     version = Column(String, nullable=True)
@@ -90,9 +200,12 @@ class Component(Base):
 
 class Dependency(Base):
     __tablename__ = "dependencies"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "parent_purl", "child_purl", name="uq_dependencies_scan_edge"),
+    )
 
     id = Column(String, primary_key=True)
-    scan_id = Column(String, ForeignKey("scans.id"), nullable=False)
+    scan_id = Column(String, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True)
     parent_purl = Column(String, nullable=False)
     child_purl = Column(String, nullable=False)
 
@@ -103,7 +216,7 @@ class Finding(Base):
     __tablename__ = "findings"
 
     id = Column(String, primary_key=True)
-    scan_id = Column(String, ForeignKey("scans.id"), nullable=False)
+    scan_id = Column(String, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False, index=True)
     component_purl = Column(String, nullable=False)
     component_name = Column(String, nullable=True)
     category = Column(String, nullable=False)
@@ -124,10 +237,13 @@ class Finding(Base):
 
 class RiskHistory(Base):
     __tablename__ = "risk_history"
+    __table_args__ = (
+        UniqueConstraint("scan_id", name="uq_risk_history_scan"),
+    )
 
     id = Column(String, primary_key=True)
-    project_id = Column(String, ForeignKey("projects.id"), nullable=False)
-    scan_id = Column(String, ForeignKey("scans.id"), nullable=False)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    scan_id = Column(String, ForeignKey("scans.id", ondelete="CASCADE"), nullable=False)
     score = Column(Float, nullable=False)
     risk_level = Column(String, nullable=False)
     confidence = Column(Float, nullable=True)
@@ -145,7 +261,7 @@ class Policy(Base):
     __tablename__ = "policies"
 
     id = Column(String, primary_key=True)
-    project_id = Column(String, ForeignKey("projects.id"), nullable=False)
+    project_id = Column(String, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String, nullable=False)
     environment = Column(String, default="production")
     rules = Column(JSON, default=dict)
@@ -159,7 +275,7 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id = Column(String, primary_key=True)
-    organization_id = Column(String, ForeignKey("organizations.id"), nullable=True)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="SET NULL"), nullable=True, index=True)
     user_id = Column(String, nullable=True)
     action = Column(String, nullable=False)
     resource_type = Column(String, nullable=True)

@@ -1,16 +1,43 @@
-"""Security utilities: API key validation, hashing, audit helpers."""
+"""Security utilities: Argon2id password hashing, token hashing, RBAC, and fail-closed auth."""
 import hashlib
+import hmac
 import logging
+import secrets
 import uuid
 from datetime import datetime, timezone
-from fastapi import Request, HTTPException, Security
-from fastapi.security import APIKeyHeader
+from typing import Optional
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from fastapi import Depends, HTTPException, Request, Security, status
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.db.base import get_db
 
 logger = logging.getLogger(__name__)
 
-api_key_header = APIKeyHeader(name=settings.API_KEY_HEADER, auto_error=False)
+bearer_scheme = HTTPBearer(
+    auto_error=False,
+    description="DB-backed Bearer session token (`sct_...`) or organization API key (`sck_...`).",
+)
+api_key_header = APIKeyHeader(
+    name=settings.API_KEY_HEADER,
+    auto_error=False,
+    description="Organization-scoped API key sent in X-API-Key.",
+)
+
+# Argon2id (OWASP recommended parameters: 64 MiB memory, 3 iterations, 4 lanes)
+_password_hasher = PasswordHasher(
+    time_cost=3,
+    memory_cost=65536,
+    parallelism=4,
+    hash_len=32,
+    salt_len=16,
+)
+
+VALID_ROLES = {"admin", "analyst", "viewer"}
 
 
 def generate_id(prefix: str = "") -> str:
@@ -29,44 +56,296 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def get_expected_api_key() -> str | None:
-    """Retrieve expected API key from environment configuration."""
-    if settings.API_KEY:
-        return settings.API_KEY
-    if settings.SECRET_KEY:
-        return settings.SECRET_KEY
-    return None
+def ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Normalize naive datetimes (e.g., from SQLite) to UTC-aware datetimes."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
-async def validate_api_key(api_key: str = Security(api_key_header)) -> str:
-    """Validate API key on protected mutation endpoints if configured."""
-    expected = get_expected_api_key()
-    if not expected:
-        # Development / local mode: No authentication key required
-        return ""
+def hash_password(password: str) -> str:
+    """Hash a plaintext password using Argon2id with a unique random salt."""
+    if not password:
+        raise ValueError("Password cannot be empty")
+    return _password_hasher.hash(password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    """Verify a plaintext password against an Argon2id hash in constant time."""
+    if not plain_password or not password_hash:
+        return False
+    try:
+        return _password_hasher.verify(password_hash, plain_password)
+    except (VerifyMismatchError, InvalidHashError, VerificationError):
+        return False
+
+
+def password_needs_rehash(password_hash: str) -> bool:
+    """Check whether an existing Argon2id hash should be upgraded."""
+    try:
+        return _password_hasher.check_needs_rehash(password_hash)
+    except Exception:
+        return True
+
+
+def validate_password_strength(password: str) -> None:
+    """Enforce baseline password complexity for new/updated accounts."""
+    if len(password) < 12:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "WEAK_PASSWORD", "message": "Password must be at least 12 characters long."},
+        )
+    has_upper = any(c.isupper() for c in password)
+    has_lower = any(c.islower() for c in password)
+    has_digit = any(c.isdigit() for c in password)
+    if not (has_upper and has_lower and has_digit):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "WEAK_PASSWORD",
+                "message": "Password must include uppercase, lowercase, and numeric characters.",
+            },
+        )
+
+
+# Precomputed dummy Argon2id hash for constant-time missing-user login timing
+_DUMMY_ARGON2_HASH = _password_hasher.hash("DummyTimingProtection!2026")
+
+
+def verify_dummy_password() -> None:
+    """Execute a dummy Argon2id verify to normalize timing on unknown usernames."""
+    verify_password("wrong-password", _DUMMY_ARGON2_HASH)
+
+
+def hash_token(raw_token: str) -> str:
+    """Compute a keyed HMAC-SHA256 digest (or SHA-256 fallback in dev) for token storage."""
+    secret = (settings.SECRET_KEY or "").strip()
+    if secret:
+        return hmac.new(secret.encode("utf-8"), raw_token.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def get_client_ip(request: Request) -> str:
+    """Extract client IP; only trust forwarding headers when TRUST_PROXY_HEADERS is enabled."""
+    if settings.TRUST_PROXY_HEADERS:
+        forwarded_for = request.headers.get("X-Forwarded-For")
+        if forwarded_for:
+            return forwarded_for.split(",")[0].strip()
+        real_ip = request.headers.get("X-Real-IP")
+        if real_ip:
+            return real_ip.strip()
+    return request.client.host if request.client else "127.0.0.1"
+
+
+def _authenticate_api_key(raw_key: str, db: Session) -> Optional[dict]:
+    """Validate an API key against DB-backed, organization-scoped ApiKey records."""
+    if not raw_key:
+        return None
+
+    from app.db import repositories as repo
+
+    key_record = repo.get_active_api_key_by_hash(db, hash_token(raw_key))
+    if not key_record:
+        return None
+
+    exp = ensure_utc(key_record.expires_at)
+    if exp and utc_now() > exp:
+        return None
+
+    role = (key_record.role or "").strip().lower()
+    if role not in VALID_ROLES:
+        return None
+
+    key_record.last_used_at = utc_now()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    org = repo.get_organization(db, key_record.organization_id)
+    return {
+        "id": key_record.id,
+        "username": f"apikey:{key_record.name}",
+        "name": key_record.name,
+        "role": role,
+        "organization_id": key_record.organization_id,
+        "organization": org.name if org else "Default Organization",
+        "auth_type": "api_key",
+    }
+
+
+async def validate_api_key(
+    api_key: Optional[str] = Security(api_key_header),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Fail-closed API key validation dependency."""
     if not api_key:
         raise HTTPException(
-            status_code=401,
-            detail={"code": "UNAUTHORIZED", "message": "Missing required API key header (X-API-Key)"}
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "UNAUTHORIZED", "message": "Missing required API key header (X-API-Key)"},
         )
-    if api_key != expected:
+    principal = _authenticate_api_key(api_key.strip(), db)
+    if not principal:
         raise HTTPException(
-            status_code=403,
-            detail={"code": "FORBIDDEN", "message": "Invalid API key"}
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "FORBIDDEN", "message": "Invalid or expired API key"},
         )
-    return api_key
+    return principal
 
+
+def get_current_principal(
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
+    x_api_key: Optional[str] = Security(api_key_header),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Fail-closed authentication dependency accepting DB session Bearer tokens or valid API keys."""
+    from app.db import repositories as repo
+
+    bearer_token: Optional[str] = None
+    if credentials and (credentials.scheme or "").lower() == "bearer":
+        bearer_token = (credentials.credentials or "").strip() or None
+
+    if not bearer_token and not x_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "UNAUTHORIZED", "message": "Missing authentication credentials"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # API key path (via X-API-Key header or Bearer sck_...)
+    if x_api_key:
+        principal = _authenticate_api_key(x_api_key.strip(), db)
+        if not principal:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "INVALID_API_KEY", "message": "Invalid or expired API key"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return principal
+
+    if bearer_token and bearer_token.startswith("sck_"):
+        principal = _authenticate_api_key(bearer_token, db)
+        if not principal:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "INVALID_API_KEY", "message": "Invalid or expired API key"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return principal
+
+    # DB-backed user session token
+    if not bearer_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "UNAUTHORIZED", "message": "Missing authentication credentials"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    session_row = repo.get_active_session_by_token_hash(db, hash_token(bearer_token))
+    if not session_row:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "INVALID_TOKEN", "message": "Session expired or invalid token"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    expires_at = ensure_utc(session_row.expires_at)
+    if expires_at and utc_now() > expires_at:
+        repo.revoke_session_by_token_hash(db, session_row.token_hash)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "TOKEN_EXPIRED", "message": "Session token has expired"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user = repo.get_user_by_id(db, session_row.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "INVALID_TOKEN", "message": "User account disabled or missing"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    org = repo.get_organization(db, user.organization_id)
+    return {
+        "id": user.id,
+        "username": user.username,
+        "name": user.name,
+        "role": user.role,
+        "organization_id": user.organization_id,
+        "organization": org.name if org else "Default Organization",
+        "auth_type": "session",
+    }
+
+
+def require_roles(*allowed_roles: str):
+    """Build a FastAPI dependency enforcing RBAC roles."""
+    allowed = {r.lower() for r in allowed_roles}
+
+    def _checker(principal: dict = Depends(get_current_principal)) -> dict:
+        role = (principal.get("role") or "").lower()
+        if role not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "FORBIDDEN",
+                    "message": f"Role '{role or 'unknown'}' lacks permission for this action",
+                },
+            )
+        return principal
+
+    return _checker
+
+
+def assert_org_access(principal: dict, resource_org_id: Optional[str]) -> None:
+    """Verify tenant/organization ownership of a resource."""
+    user_org = principal.get("organization_id")
+    target_org = resource_org_id or "org_default"
+    if not user_org or user_org != target_org:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "FORBIDDEN",
+                "message": "Access denied: resource belongs to a different organization",
+            },
+        )
+
+
+def get_authorized_project(db: Session, project_id: str, principal: dict):
+    """Fetch a project and enforce organization ownership."""
+    from app.db import repositories as repo
+
+    project = repo.get_project(db, project_id)
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "PROJECT_NOT_FOUND", "message": f"Project {project_id} not found"},
+        )
+    assert_org_access(principal, project.organization_id)
+    return project
+
+
+def get_authorized_scan(db: Session, scan_id: str, principal: dict):
+    """Fetch a scan and enforce organization ownership via its parent project."""
+    from app.db import repositories as repo
+
+    scan = repo.get_scan(db, scan_id)
+    if not scan:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "SCAN_NOT_FOUND", "message": f"Scan {scan_id} not found"},
+        )
+    project = get_authorized_project(db, scan.project_id, principal)
+    return scan, project
 
 
 def sanitize_filename(filename: str) -> str:
     """Sanitize a filename to prevent path traversal across Windows and Linux."""
-    # Normalize backslashes to forward slashes regardless of OS
     clean = filename.replace("\\", "/")
-    # Extract only the base component
     clean = clean.split("/")[-1]
-    # Remove any non-whitelisted characters
     safe = "".join(c for c in clean if c.isalnum() or c in ".-_")
-    # Strip any consecutive dot traversal remnants
     while ".." in safe:
         safe = safe.replace("..", "")
     return safe or "unnamed"

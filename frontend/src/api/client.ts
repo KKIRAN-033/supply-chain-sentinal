@@ -25,6 +25,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   });
 
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/bootstrap')) {
+      localStorage.removeItem('sentinel_auth_token');
+      localStorage.removeItem('sentinel_user');
+      window.dispatchEvent(new Event('sentinel:auth-expired'));
+    }
     const error = await res.json().catch(() => ({ message: res.statusText }));
     const errorMsg = (typeof error.detail === 'string' ? error.detail : error.detail?.message) || error.message || `API error ${res.status}`;
     throw new Error(errorMsg);
@@ -35,6 +40,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
 export const api = {
   // Auth
+  authStatus: () =>
+    request<{ initialized: boolean; bootstrap_required: boolean; bootstrap_token_required?: boolean }>('/auth/status'),
+  bootstrapAdmin: (data: { username: string; name: string; password: string; bootstrap_token?: string }) =>
+    request<{ access_token: string; token_type: string; expires_in: number; user: any }>('/auth/bootstrap', {
+      method: 'POST',
+      headers: data.bootstrap_token ? { 'X-Bootstrap-Token': data.bootstrap_token } : {},
+      body: JSON.stringify(data),
+    }),
   login: (data: { username: string; password: string }) =>
     request<{ access_token: string; token_type: string; expires_in: number; user: any }>('/auth/login', {
       method: 'POST',
@@ -116,6 +129,3 @@ export const api = {
       `/ai/suggested-questions?project_id=${encodeURIComponent(projectId)}${findingId ? `&finding_id=${encodeURIComponent(findingId)}` : ''}`
     ),
 };
-
-
-

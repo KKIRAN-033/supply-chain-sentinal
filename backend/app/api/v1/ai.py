@@ -1,14 +1,16 @@
-"""AI Security Analyst API endpoints."""
+"""AI Security Analyst API endpoints with RBAC & organization isolation."""
 import logging
-from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from typing import Optional
 
-from app.db.base import get_db
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.core.security import get_authorized_project, get_authorized_scan, get_current_principal
 from app.db import repositories as repo
-from app.engine.ai.context import build_security_context
+from app.db.base import get_db
 from app.engine.ai.analyst import AISecurityAnalyst
+from app.engine.ai.context import build_security_context
 
 logger = logging.getLogger(__name__)
 
@@ -20,16 +22,26 @@ class AIAnalyzeRequest(BaseModel):
     scan_id: Optional[str] = None
     finding_id: Optional[str] = None
     component_purl: Optional[str] = None
-    question: Optional[str] = None
-    mode: Optional[str] = "auto"
+    question: Optional[str] = Field(default=None, max_length=2000)
+    mode: Optional[str] = Field(default="auto", max_length=32)
 
 
 @router.post("/analyze")
-def analyze_security_context(req: AIAnalyzeRequest, db: Session = Depends(get_db)):
-    """Unified AI Security Analyst endpoint.
-    
-    Grounds all analysis, risk explanations, and remediation in authoritative backend data.
-    """
+def analyze_security_context(
+    req: AIAnalyzeRequest,
+    principal: dict = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    """Unified AI Security Analyst endpoint grounded in authorized project/scan data."""
+    project = get_authorized_project(db, req.project_id, principal)
+    if req.scan_id:
+        scan, _ = get_authorized_scan(db, req.scan_id, principal)
+        if scan.project_id != project.id:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "FORBIDDEN", "message": "Scan does not belong to specified project"},
+            )
+
     try:
         context = build_security_context(
             db,
@@ -47,7 +59,6 @@ def analyze_security_context(req: AIAnalyzeRequest, db: Session = Depends(get_db
     analyst = AISecurityAnalyst()
     result = analyst.analyze(context, question=req.question, mode=req.mode or "auto")
 
-    # Record structured audit event for AI assistance
     try:
         repo.save_audit_event(
             db,
@@ -62,6 +73,8 @@ def analyze_security_context(req: AIAnalyzeRequest, db: Session = Depends(get_db
                 "recommended_action": result.get("recommended_solution", {}).get("action"),
                 "target_version": result.get("recommended_solution", {}).get("target_version"),
             },
+            org_id=project.organization_id,
+            user_id=principal["id"],
         )
     except Exception as e:
         logger.warning(f"Failed to record AI audit event: {e}")
@@ -70,8 +83,15 @@ def analyze_security_context(req: AIAnalyzeRequest, db: Session = Depends(get_db
 
 
 @router.get("/suggested-questions")
-def get_suggested_questions(project_id: str, finding_id: Optional[str] = None, db: Session = Depends(get_db)):
-    """Return contextual, evidence-grounded questions tailored to active finding or project state."""
+def get_suggested_questions(
+    project_id: str,
+    finding_id: Optional[str] = None,
+    principal: dict = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    """Return contextual, evidence-grounded questions for an authorized project."""
+    get_authorized_project(db, project_id, principal)
+
     if finding_id:
         return [
             {"id": "explain", "text": "Explain this finding simply.", "mode": "explain"},
@@ -82,7 +102,6 @@ def get_suggested_questions(project_id: str, finding_id: Optional[str] = None, d
             {"id": "commands", "text": "What exact shell commands should I run?", "mode": "remediate"},
         ]
 
-    # Project-level questions
     return [
         {"id": "why_score", "text": "Why is the risk score this high?", "mode": "risk"},
         {"id": "what_first", "text": "Which finding should I fix first?", "mode": "prioritize"},

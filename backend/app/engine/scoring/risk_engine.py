@@ -1,18 +1,21 @@
 """Deterministic risk engine.
 
 The authoritative security decision core.
-Combines weighted signals from all analysis engines into a single
-risk score with explicit confidence and data quality.
+Combines weighted signals from all analysis engines with threat-dominance
+floors so confirmed critical vulnerabilities and malicious packages cannot
+be diluted into LOW or MEDIUM risk.
 
 CRITICAL: LLM/AI never determines the final score.
 """
 import logging
 from collections import defaultdict
-from app.core.constants import score_to_risk_level, DataQuality
+from typing import Optional
+
+from app.core.constants import DataQuality, score_to_risk_level
 
 logger = logging.getLogger(__name__)
 
-# Category weights for final score calculation
+# Category weights for baseline score composition
 CATEGORY_WEIGHTS = {
     "VULNERABILITY": 0.40,
     "BEHAVIORAL": 0.20,
@@ -21,32 +24,108 @@ CATEGORY_WEIGHTS = {
     "DEPENDENCY_HEALTH": 0.10,
 }
 
+# Threat categories whose confirmed severity must never be diluted by zeros elsewhere
+_THREAT_CATEGORIES = {"VULNERABILITY", "BEHAVIORAL", "TYPOSQUATTING", "REPUTATION"}
+_VERIFIED_VULN_SOURCES = {"local", "osv", "ghsa", "nvd", "cisa_kev"}
+_VERIFIED_MALICIOUS_SOURCES = {"reputation_db", "osv", "ghsa"}
+_CONFIRMED_CONFIDENCE_THRESHOLD = 0.75
+_VERIFIED_HEURISTIC_CONFIDENCE_THRESHOLD = 0.85
+
+
+def _extract_confidence(finding: dict, evidence: dict) -> float:
+    raw = finding.get("confidence", evidence.get("confidence", 0.5))
+    try:
+        return max(0.0, min(1.0, float(raw)))
+    except (TypeError, ValueError):
+        return 0.5
+
+
+def _compute_threat_floor(findings: list[dict]) -> float:
+    """Compute a deterministic minimum risk score ONLY from verified high-impact threats.
+
+    Low-confidence findings or unverified heuristics (such as unconfirmed
+    behavioral or typosquatting alerts) do not enforce dominance floors and
+    contribute strictly through weighted category scoring.
+    """
+    floor = 0.0
+    for f in findings:
+        category = (f.get("category") or "").upper()
+        severity = (f.get("severity") or "").upper()
+        evidence = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
+        source = str(evidence.get("source") or "").strip().lower()
+        rep_status = str(evidence.get("status") or "").strip().lower()
+        cve_id = str(f.get("cve_id") or evidence.get("cve_id") or "").strip()
+        explicitly_verified = evidence.get("verified")
+        conf = _extract_confidence(f, evidence)
+
+        if explicitly_verified is False:
+            continue
+
+        is_kev = bool(evidence.get("is_kev") or f.get("is_kev"))
+        is_confirmed_malicious = (
+            category == "REPUTATION"
+            and rep_status == "malicious"
+            and (source in _VERIFIED_MALICIOUS_SOURCES or explicitly_verified is True)
+            and conf >= _CONFIRMED_CONFIDENCE_THRESHOLD
+        )
+        is_verified_kev = (
+            is_kev
+            and (source in _VERIFIED_VULN_SOURCES or bool(cve_id) or explicitly_verified is True)
+            and conf >= _CONFIRMED_CONFIDENCE_THRESHOLD
+        )
+
+        if is_confirmed_malicious or is_verified_kev:
+            floor = max(floor, 90.0)
+            continue
+
+        if category == "VULNERABILITY":
+            has_advisory_proof = bool(cve_id) or source in _VERIFIED_VULN_SOURCES or explicitly_verified is True
+            if not (has_advisory_proof and conf >= _CONFIRMED_CONFIDENCE_THRESHOLD):
+                continue
+        elif category in ("BEHAVIORAL", "TYPOSQUATTING"):
+            if not (explicitly_verified is True and conf >= _VERIFIED_HEURISTIC_CONFIDENCE_THRESHOLD):
+                continue
+        else:
+            continue
+
+        if severity == "CRITICAL":
+            floor = max(floor, 82.0)
+        elif severity == "HIGH":
+            floor = max(floor, 62.0)
+        elif severity == "MEDIUM":
+            floor = max(floor, 32.0)
+
+    return floor
+
 
 def calculate_risk(
     findings: list[dict],
     blast_radius: dict = None,
+    provider_status: Optional[dict] = None,
 ) -> dict:
     """Calculate deterministic risk score from processed findings.
-    
-    Returns:
-        {
-            "risk_score": float,
-            "risk_level": str,
-            "confidence": float,
-            "data_quality": str,
-            "risk_factors": list,
-            "metrics_breakdown": dict,
-            "vulnerable_count": int,
-            "suspicious_count": int,
-            "outdated_count": int,
-        }
+
+    Args:
+        findings: Processed security findings.
+        blast_radius: Optional blast radius summary from DependencyGraph.
+        provider_status: Optional intelligence provider health summary.
     """
     if not findings:
+        if provider_status and provider_status.get("all_succeeded") is True:
+            quality = DataQuality.COMPLETE.value
+            confidence = 0.85
+        elif provider_status and provider_status.get("any_failed"):
+            quality = DataQuality.PARTIAL.value
+            confidence = 0.5
+        else:
+            quality = DataQuality.MINIMAL.value
+            confidence = 0.5
+
         return {
-            "risk_score": 0,
+            "risk_score": 0.0,
             "risk_level": "LOW",
-            "confidence": 0.5,
-            "data_quality": DataQuality.MINIMAL.value,
+            "confidence": confidence,
+            "data_quality": quality,
             "risk_factors": [],
             "metrics_breakdown": {cat: 0 for cat in CATEGORY_WEIGHTS},
             "vulnerable_count": 0,
@@ -57,69 +136,73 @@ def calculate_risk(
     # Group findings by category
     by_category: dict[str, list[dict]] = defaultdict(list)
     for f in findings:
-        by_category[f.get("category", "UNKNOWN")].append(f)
+        by_category[(f.get("category") or "UNKNOWN").upper()].append(f)
 
-    # Calculate per-category scores (max score per category)
+    # Calculate per-category scores
     category_scores = {}
-    for category, weight in CATEGORY_WEIGHTS.items():
+    for category in CATEGORY_WEIGHTS:
         cat_findings = by_category.get(category, [])
         if cat_findings:
-            # Use weighted combination: max score dominates, with contribution from count
-            max_score = max(f.get("score", 0) for f in cat_findings)
-            count_factor = min(len(cat_findings) * 5, 20)  # More findings = more risk, capped
-            category_scores[category] = min(max_score + count_factor, 100)
+            max_score = max(float(f.get("score") or 0.0) for f in cat_findings)
+            count_factor = min(len(cat_findings) * 5, 20)
+            category_scores[category] = min(max_score + count_factor, 100.0)
         else:
-            category_scores[category] = 0
+            category_scores[category] = 0.0
 
-    # Calculate weighted risk score
-    risk_score = sum(
-        category_scores.get(cat, 0) * weight
+    # Calculate weighted baseline score
+    weighted_score = sum(
+        category_scores.get(cat, 0.0) * weight
         for cat, weight in CATEGORY_WEIGHTS.items()
     )
 
     # Apply blast radius boost
     if blast_radius and blast_radius.get("total_affected_components", 0) > 3:
         blast_boost = min(blast_radius["total_affected_components"] * 2, 15)
-        risk_score = min(risk_score + blast_boost, 100)
+        weighted_score = min(weighted_score + blast_boost, 100.0)
 
-    risk_score = round(risk_score, 1)
+    # Enforce deterministic threat-dominance floor
+    threat_floor = _compute_threat_floor(findings)
+    risk_score = min(round(max(weighted_score, threat_floor), 1), 100.0)
 
-    # Calculate confidence (based on data quality signals)
-    confidences = [f.get("confidence", 0.5) for f in findings]
+    # Confidence calculation
+    confidences = [float(f.get("confidence", 0.5)) for f in findings]
     avg_confidence = sum(confidences) / len(confidences) if confidences else 0.5
 
-    # Data quality assessment
-    has_vuln_data = len(by_category.get("VULNERABILITY", [])) > 0 or True  # We always check
-    has_behavioral = len(by_category.get("BEHAVIORAL", [])) >= 0
-    has_health = len(by_category.get("DEPENDENCY_HEALTH", [])) >= 0
-    source_diversity = len(set(
-        f.get("evidence", {}).get("source", "") for f in findings if f.get("evidence")
-    ))
+    # Data quality assessment (based on real source coverage and provider health)
+    sources = {
+        str(f.get("evidence", {}).get("source", "")).strip()
+        for f in findings
+        if isinstance(f.get("evidence"), dict) and f.get("evidence", {}).get("source")
+    }
+    has_provider_failures = bool(provider_status and provider_status.get("any_failed"))
 
-    if source_diversity >= 2 and avg_confidence > 0.7:
+    if has_provider_failures:
+        data_quality = DataQuality.PARTIAL.value
+    elif len(sources) >= 2 and avg_confidence > 0.7:
         data_quality = DataQuality.COMPLETE.value
-    elif avg_confidence > 0.5:
+    elif len(sources) >= 1 and avg_confidence > 0.5:
         data_quality = DataQuality.PARTIAL.value
     else:
         data_quality = DataQuality.MINIMAL.value
 
-    # Build risk factors
+    # Top 5 contributing findings
     risk_factors = []
-    for f in sorted(findings, key=lambda x: x.get("score", 0), reverse=True)[:5]:
-        risk_factors.append({
-            "category": f.get("category"),
-            "component": f.get("component_name"),
-            "severity": f.get("severity"),
-            "score_contribution": f.get("score", 0),
-            "title": f.get("title"),
-        })
+    for f in sorted(findings, key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]:
+        risk_factors.append(
+            {
+                "category": f.get("category"),
+                "component": f.get("component_name"),
+                "severity": f.get("severity"),
+                "score_contribution": f.get("score", 0),
+                "title": f.get("title"),
+            }
+        )
 
-    # Count categories
     vuln_count = len(by_category.get("VULNERABILITY", []))
     suspicious_count = (
-        len(by_category.get("BEHAVIORAL", [])) +
-        len(by_category.get("TYPOSQUATTING", [])) +
-        len(by_category.get("REPUTATION", []))
+        len(by_category.get("BEHAVIORAL", []))
+        + len(by_category.get("TYPOSQUATTING", []))
+        + len(by_category.get("REPUTATION", []))
     )
     outdated_count = len(by_category.get("DEPENDENCY_HEALTH", []))
 
@@ -130,11 +213,11 @@ def calculate_risk(
         "data_quality": data_quality,
         "risk_factors": risk_factors,
         "metrics_breakdown": {
-            "vulnerability": category_scores.get("VULNERABILITY", 0),
-            "behavioral": category_scores.get("BEHAVIORAL", 0),
-            "typosquatting": category_scores.get("TYPOSQUATTING", 0),
-            "reputation": category_scores.get("REPUTATION", 0),
-            "health": category_scores.get("DEPENDENCY_HEALTH", 0),
+            "vulnerability": category_scores.get("VULNERABILITY", 0.0),
+            "behavioral": category_scores.get("BEHAVIORAL", 0.0),
+            "typosquatting": category_scores.get("TYPOSQUATTING", 0.0),
+            "reputation": category_scores.get("REPUTATION", 0.0),
+            "health": category_scores.get("DEPENDENCY_HEALTH", 0.0),
         },
         "vulnerable_count": vuln_count,
         "suspicious_count": suspicious_count,

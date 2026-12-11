@@ -29,12 +29,12 @@ export default function SettingsPage() {
             <span>🔑</span> API Key Configuration
           </h2>
           <p className="text-xs text-gray-400">
-            Configure authorization token sent to backend routes with <code className="bg-sentinel-surface px-1.5 py-0.5 rounded text-sentinel-accent font-mono">X-API-Key</code>.
+            Configure an organization-scoped API key (<code className="bg-sentinel-surface px-1.5 py-0.5 rounded text-sentinel-accent font-mono">sck_...</code>) issued via <code className="bg-sentinel-surface px-1.5 py-0.5 rounded text-sentinel-accent font-mono">/api/v1/auth/api-keys</code>, sent in <code className="bg-sentinel-surface px-1.5 py-0.5 rounded text-sentinel-accent font-mono">X-API-Key</code>.
           </p>
           <div className="space-y-2">
             <input
               type="password"
-              placeholder="Enter Sentinel API Key (Optional in local dev)"
+              placeholder="Enter Organization Scoped API Key (sck_...)"
               value={apiKey}
               onChange={e => setApiKey(e.target.value)}
               className="input-field text-xs py-2 font-mono"

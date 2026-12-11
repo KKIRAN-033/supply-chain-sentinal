@@ -7,6 +7,7 @@ Celery/Redis workers in the future.
 import logging
 import traceback
 from datetime import datetime, timezone
+from typing import Callable, Optional
 
 from sqlalchemy.orm import Session
 
@@ -35,7 +36,18 @@ from app.engine.remediation.remediation_engine import generate_remediation
 logger = logging.getLogger(__name__)
 
 
-def run_scan(scan_id: str, raw_content: str, db: Session):
+def _ensure_not_aborted(should_abort: Optional[Callable[[], bool]], scan_id: str, stage: str) -> None:
+    if should_abort and should_abort():
+        raise repo.StaleLeaseError(f"Aborted scan {scan_id} before {stage}: worker lease no longer held")
+
+
+def run_scan(
+    scan_id: str,
+    raw_content: str,
+    db: Session,
+    should_abort: Optional[Callable[[], bool]] = None,
+    lease: Optional[repo.ScanLease] = None,
+):
     """Execute the full scan pipeline.
     
     This function is portable — it only needs a scan_id, raw content,
@@ -46,34 +58,37 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
         if not scan:
             logger.error(f"Scan {scan_id} not found")
             return
+        _ensure_not_aborted(should_abort, scan_id, "PARSING")
 
         project = repo.get_project(db, scan.project_id)
         environment = project.environment if project else "production"
         criticality = project.criticality if project else "medium"
 
         # ── STAGE 1: Parsing ──
-        _update_status(db, scan_id, ScanStatus.PARSING)
+        _update_status(db, scan_id, ScanStatus.PARSING, lease=lease)
         fmt = detect_format(raw_content, scan.input_format or "auto")
         if fmt.value in ("unknown", "unknown_json"):
-            _fail_scan(db, scan_id, "UNSUPPORTED_FORMAT", "Unsupported input format: schema not recognized")
+            _fail_scan(db, scan_id, "UNSUPPORTED_FORMAT", "Unsupported input format: schema not recognized", lease=lease)
             return
         if fmt.value == "malformed_json":
-            _fail_scan(db, scan_id, "INVALID_SBOM", "Malformed JSON syntax in input file")
+            _fail_scan(db, scan_id, "INVALID_SBOM", "Malformed JSON syntax in input file", lease=lease)
             return
 
         try:
             components = parse(raw_content, fmt)
         except Exception as e:
-            _fail_scan(db, scan_id, "INVALID_SBOM", f"Parse error: {str(e)}")
+            _fail_scan(db, scan_id, "INVALID_SBOM", f"Parse error: {str(e)}", lease=lease)
             return
 
         if not components:
-            _fail_scan(db, scan_id, "INVALID_SBOM", "No components found in input")
+            _fail_scan(db, scan_id, "INVALID_SBOM", "No components found in input", lease=lease)
             return
 
         provenance = extract_provenance(raw_content, fmt)
+        _ensure_not_aborted(should_abort, scan_id, "NORMALIZING")
         repo.update_scan(
             db, scan_id,
+            lease=lease,
             input_format=fmt.value,
             spec_version=provenance.get("spec_version"),
             serial_number=provenance.get("serial_number"),
@@ -81,23 +96,26 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
         )
 
         # ── STAGE 2: Normalization ──
-        _update_status(db, scan_id, ScanStatus.NORMALIZING)
+        _update_status(db, scan_id, ScanStatus.NORMALIZING, lease=lease)
         components = normalize(components, scan.input_ecosystem or "")
 
-        # Persist components
-        repo.save_components(db, scan_id, [c.to_db_dict() for c in components])
-        repo.update_scan(db, scan_id, total_components=len(components))
+        # Persist components idempotently inside lease-fenced transaction
+        _ensure_not_aborted(should_abort, scan_id, "SAVE_COMPONENTS")
+        repo.save_components(db, scan_id, [c.to_db_dict() for c in components], lease=lease)
+        repo.update_scan(db, scan_id, lease=lease, total_components=len(components))
 
         # ── STAGE 3: Dependency Graph ──
-        _update_status(db, scan_id, ScanStatus.BUILDING_GRAPH)
+        _ensure_not_aborted(should_abort, scan_id, "BUILDING_GRAPH")
+        _update_status(db, scan_id, ScanStatus.BUILDING_GRAPH, lease=lease)
         dep_graph = DependencyGraph()
         dep_graph.build_from_components(components)
         edges = dep_graph.get_all_edges()
-        if edges:
-            repo.save_dependencies(db, scan_id, edges)
+        # Always replace dependency edges (including empty graph) so retries leave no partial edges
+        repo.save_dependencies(db, scan_id, edges or [], lease=lease)
 
         # ── STAGE 4: Intelligence Enrichment (Live Threat Intelligence) ──
-        _update_status(db, scan_id, ScanStatus.ENRICHING)
+        _ensure_not_aborted(should_abort, scan_id, "ENRICHING")
+        _update_status(db, scan_id, ScanStatus.ENRICHING, lease=lease)
         # Include local deterministic intelligence without network bottlenecks
         providers = [LocalProvider()]
         try:
@@ -120,7 +138,8 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
             logger.warning(f"GHSA provider unavailable: {e}")
 
         # ── STAGE 5: Security Analysis ──
-        _update_status(db, scan_id, ScanStatus.ANALYZING)
+        _ensure_not_aborted(should_abort, scan_id, "ANALYZING")
+        _update_status(db, scan_id, ScanStatus.ANALYZING, lease=lease)
         all_findings = []
 
         # Vulnerability engine
@@ -156,11 +175,13 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
         contextual_findings = generate_remediation(contextual_findings)
 
         # ── STAGE 10: Risk Scoring ──
-        _update_status(db, scan_id, ScanStatus.SCORING)
+        _ensure_not_aborted(should_abort, scan_id, "SCORING")
+        _update_status(db, scan_id, ScanStatus.SCORING, lease=lease)
         risk_result = calculate_risk(contextual_findings, blast_radius)
 
         # ── STAGE 11: Policy ──
-        _update_status(db, scan_id, ScanStatus.APPLYING_POLICY)
+        _ensure_not_aborted(should_abort, scan_id, "APPLYING_POLICY")
+        _update_status(db, scan_id, ScanStatus.APPLYING_POLICY, lease=lease)
         policies = repo.get_policies(db, scan.project_id)
         custom_rules = policies[0].rules if policies else None
         policy_result = evaluate_policy(
@@ -171,9 +192,13 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
         )
 
         # ── STAGE 12: Persist Results ──
-        repo.save_findings(db, scan_id, contextual_findings)
+        _ensure_not_aborted(should_abort, scan_id, "PERSIST")
 
-        repo.update_scan(db, scan_id,
+        repo.save_findings(db, scan_id, contextual_findings, lease=lease)
+
+        repo.update_scan(
+            db, scan_id,
+            lease=lease,
             status=ScanStatus.COMPLETED.value,
             overall_score=risk_result["risk_score"],
             risk_level=risk_result["risk_level"],
@@ -187,7 +212,7 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
             completed_at=utc_now(),
         )
 
-        # Save risk history
+        # Save risk history idempotently & fenced
         severity_counts = _count_severities(contextual_findings)
         repo.save_risk_history(
             db, scan.project_id, scan_id,
@@ -199,15 +224,20 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
             high_count=severity_counts.get("HIGH", 0),
             medium_count=severity_counts.get("MEDIUM", 0),
             low_count=severity_counts.get("LOW", 0),
+            lease=lease,
         )
 
         # Audit log
-        repo.save_audit_event(db, "scan_completed", "scan", scan_id, {
-            "risk_score": risk_result["risk_score"],
-            "risk_level": risk_result["risk_level"],
-            "findings_count": len(contextual_findings),
-            "policy_decision": policy_result["decision"],
-        })
+        repo.save_audit_event(
+            db, "scan_completed", "scan", scan_id,
+            {
+                "risk_score": risk_result["risk_score"],
+                "risk_level": risk_result["risk_level"],
+                "findings_count": len(contextual_findings),
+                "policy_decision": policy_result["decision"],
+            },
+            lease=lease,
+        )
 
         logger.info(
             f"Scan {scan_id} completed: score={risk_result['risk_score']}, "
@@ -216,29 +246,51 @@ def run_scan(scan_id: str, raw_content: str, db: Session):
             f"findings={len(contextual_findings)}"
         )
 
+    except repo.StaleLeaseError:
+        db.rollback()
+        logger.warning(f"Scan {scan_id} halted: stale lease rejected at transaction boundary")
+        raise
     except Exception as e:
         logger.error(f"Scan {scan_id} failed: {e}\n{traceback.format_exc()}")
-        _fail_scan(db, scan_id, "SCAN_ERROR", str(e))
+        try:
+            _fail_scan(db, scan_id, "SCAN_ERROR", str(e), lease=lease)
+        except repo.StaleLeaseError:
+            db.rollback()
+            logger.warning(f"Scan {scan_id} error persistence aborted: stale lease")
+            raise
 
 
-def _update_status(db: Session, scan_id: str, status: ScanStatus):
-    """Update scan status."""
-    repo.update_scan(db, scan_id, status=status.value)
+def _update_status(db: Session, scan_id: str, status: ScanStatus, lease: Optional[repo.ScanLease] = None):
+    """Update scan status within optional active lease."""
+    repo.update_scan(db, scan_id, lease=lease, status=status.value)
     logger.info(f"Scan {scan_id} -> {status.value}")
 
 
-def _fail_scan(db: Session, scan_id: str, error_code: str, message: str):
-    """Mark scan as failed with structured error."""
-    repo.update_scan(db, scan_id,
+def _fail_scan(
+    db: Session,
+    scan_id: str,
+    error_code: str,
+    message: str,
+    lease: Optional[repo.ScanLease] = None,
+):
+    """Mark scan as failed cleanly while cleaning partial scan artifacts."""
+    repo.cleanup_partial_scan_artifacts(db, scan_id, lease=lease)
+    repo.update_scan(
+        db, scan_id,
+        lease=lease,
         status=ScanStatus.FAILED.value,
         error_code=error_code,
         error_message=message,
         completed_at=utc_now(),
     )
-    repo.save_audit_event(db, "scan_failed", "scan", scan_id, {
-        "error_code": error_code,
-        "error_message": message,
-    })
+    repo.save_audit_event(
+        db, "scan_failed", "scan", scan_id,
+        {
+            "error_code": error_code,
+            "error_message": message,
+        },
+        lease=lease,
+    )
     logger.error(f"Scan {scan_id} FAILED: [{error_code}] {message}")
 
 

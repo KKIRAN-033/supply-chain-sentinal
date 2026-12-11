@@ -64,15 +64,41 @@ REACT FRONTEND → FASTAPI API → SCAN ORCHESTRATOR
 
 Custom per-project policies supported.
 
-## Quick Start
+## Quick Start (Local Development)
+
+> Local development and automated tests default to SQLite WAL (`backend/data/sentinel.db`). Production requires managed PostgreSQL.
 
 ### Backend
 ```bash
 cd backend
 pip install -r requirements.txt
+# Optional: seed sanitized demo baseline data (6 projects, 305 audit logs)
+python -m app.db.seed --if-empty
+# Local dev one-time provisioning option: set SCS_BOOTSTRAP_TOKEN (recommended)
+# or SCS_BOOTSTRAP_ADMIN_USERNAME / SCS_BOOTSTRAP_ADMIN_PASSWORD
 python main.py
 # Runs on http://localhost:8000
 ```
+
+### Production Provisioning & Required Environment Variables
+
+Production startup (`SCS_ENVIRONMENT=production`) fails closed unless the following are configured:
+
+1. **Managed PostgreSQL Database (`SCS_DATABASE_URL`)**:
+   - Ephemeral SQLite is rejected in production unless `SCS_ALLOW_SQLITE_IN_PRODUCTION=True` is explicitly set with durable disk storage.
+   - `render.yaml` provisions a managed PostgreSQL database (`sentinel-db`) and binds `SCS_DATABASE_URL` automatically; verify database connectivity and active backend after deployment via `GET /health/ready` (`"database_backend": "postgresql"`).
+2. **Cryptographic & Transport Security**:
+   - `SCS_SECRET_KEY`: Random secret string (`>= 32` characters, non-placeholder).
+   - `SCS_CORS_ORIGINS`: Explicit JSON origin allowlist (wildcard `*` forbidden; `SCS_CORS_ORIGIN_REGEX` rejects catch-all patterns).
+   - `SCS_TRUSTED_HOSTS`: Explicit allowed `Host` values (wildcard `*` forbidden).
+   - `SCS_TRUST_PROXY_HEADERS`: `True` when deployed behind Render/reverse-proxy `X-Forwarded-For` ingress.
+   - `SCS_WEBHOOK_SECRET`: Required for GitHub webhook HMAC-SHA256 verification.
+3. **One-Time Initial Admin Provisioning (`SCS_ALLOW_PUBLIC_BOOTSTRAP=False`)**:
+   - Public unauthenticated bootstrap is disabled by default and rejected at startup in production.
+   - Provision the single initial administrator via either:
+     - `SCS_BOOTSTRAP_ADMIN_USERNAME` + `SCS_BOOTSTRAP_ADMIN_PASSWORD` (`12+` chars, upper/lower/digit) at first boot, **or**
+     - `SCS_BOOTSTRAP_TOKEN` (`>= 24` chars) passed via `X-Bootstrap-Token` to `POST /api/v1/auth/bootstrap`.
+   - Service/CI automation uses database-backed, role-scoped API keys (`sck_...`) created via `POST /api/v1/auth/api-keys`.
 
 ### Frontend
 ```bash

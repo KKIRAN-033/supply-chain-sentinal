@@ -1,23 +1,34 @@
-"""Project API endpoints."""
-import re
-import os
+"""Project API endpoints with RBAC, organization isolation, and SSRF/path hardening."""
+import base64
 import logging
-import httpx
+import os
+import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
-from pydantic import BaseModel
 
-from app.db.base import get_db
+import httpx
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, field_validator
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.security import (
+    get_authorized_project,
+    get_current_principal,
+    require_roles,
+)
 from app.db import repositories as repo
-from app.core.security import validate_api_key
+from app.db.base import get_db
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
-
-from pydantic import BaseModel, field_validator
+_GITHUB_OWNER_REPO_RE = re.compile(
+    r"^(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+_VALID_ENVS = {"production", "staging", "development"}
+_VALID_CRITS = {"critical", "high", "medium", "low"}
 
 
 class ProjectCreateRequest(BaseModel):
@@ -30,7 +41,7 @@ class ProjectCreateRequest(BaseModel):
     @classmethod
     def validate_repo_url(cls, v: Optional[str]) -> Optional[str]:
         if not v:
-            return v
+            return None
         val = v.strip()
         if not val:
             return None
@@ -41,14 +52,17 @@ class ProjectCreateRequest(BaseModel):
             raise ValueError("Repository URL must use https://, http://, or git@")
         return val
 
+    @field_validator("environment")
+    @classmethod
+    def validate_environment(cls, v: str) -> str:
+        val = (v or "production").strip().lower()
+        return val if val in _VALID_ENVS else "production"
 
-class ProjectResponse(BaseModel):
-    id: str
-    name: str
-    repo_url: Optional[str] = None
-    environment: str
-    criticality: str
-    created_at: str
+    @field_validator("criticality")
+    @classmethod
+    def validate_criticality(cls, v: str) -> str:
+        val = (v or "medium").strip().lower()
+        return val if val in _VALID_CRITS else "medium"
 
 
 def _project_response(project) -> dict:
@@ -58,8 +72,40 @@ def _project_response(project) -> dict:
         "repo_url": project.repo_url,
         "environment": project.environment,
         "criticality": project.criticality,
+        "organization_id": getattr(project, "organization_id", "org_default"),
+        "owner_id": getattr(project, "owner_id", None),
         "created_at": str(project.created_at),
     }
+
+
+def _parse_github_repo(repo_url: str) -> tuple[str, str]:
+    """Strictly parse owner and repo name from a GitHub URL; reject non-GitHub or malformed URLs."""
+    if not repo_url:
+        raise HTTPException(status_code=400, detail="Repository URL is required")
+    match = _GITHUB_OWNER_REPO_RE.match(repo_url.strip())
+    if not match:
+        raise HTTPException(status_code=400, detail="Repository URL must be a valid github.com owner/repo URL")
+    owner, repo_name = match.group(1), match.group(2)
+    if owner in (".", "..") or repo_name in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid GitHub owner or repository name")
+    return owner, repo_name
+
+
+def _validate_manifest_relpath(path: str) -> str:
+    """Validate relative repository file path to prevent traversal or URL injection."""
+    clean = (path or "").strip().replace("\\", "/")
+    if (
+        not clean
+        or clean.startswith("/")
+        or "\x00" in clean
+        or "?" in clean
+        or "#" in clean
+        or ".." in clean.split("/")
+    ):
+        raise HTTPException(status_code=400, detail="Invalid manifest file path")
+    if not _is_manifest_file(clean):
+        raise HTTPException(status_code=400, detail="Requested path is not a supported manifest or SBOM file")
+    return clean
 
 
 def _is_manifest_file(path: str) -> bool:
@@ -69,7 +115,7 @@ def _is_manifest_file(path: str) -> bool:
         "poetry.lock", "pipfile", "pipfile.lock", "pyproject.toml",
         "pom.xml", "build.gradle", "build.gradle.kts",
         "go.mod", "go.sum", "cargo.toml", "cargo.lock",
-        "composer.json", "composer.lock", "gemfile", "gemfile.lock"
+        "composer.json", "composer.lock", "gemfile", "gemfile.lock",
     }
     if base in exact:
         return True
@@ -100,14 +146,7 @@ def _detect_format_from_path(path: str) -> str:
 
 
 def _fetch_manifests_for_repo_url(repo_url: str) -> list[dict]:
-    if not repo_url or "github.com" not in repo_url:
-        return []
-
-    match = re.search(r"github\.com[:/]([^/]+)/([^/\.]+)", repo_url.strip())
-    if not match:
-        return []
-
-    owner, repo_name = match.group(1), match.group(2)
+    owner, repo_name = _parse_github_repo(repo_url)
 
     headers = {"Accept": "application/vnd.github.v3+json"}
     gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -115,16 +154,14 @@ def _fetch_manifests_for_repo_url(repo_url: str) -> list[dict]:
         headers["Authorization"] = f"Bearer {gh_token}"
 
     with httpx.Client(timeout=10.0) as client:
-        # 1. Fetch default branch
         default_branch = "main"
         repo_resp = client.get(f"https://api.github.com/repos/{owner}/{repo_name}", headers=headers)
         if repo_resp.status_code == 200:
             default_branch = repo_resp.json().get("default_branch", "main")
 
-        # 2. Fetch git tree recursively
         tree_resp = client.get(
             f"https://api.github.com/repos/{owner}/{repo_name}/git/trees/{default_branch}?recursive=1",
-            headers=headers
+            headers=headers,
         )
 
         manifests = []
@@ -141,40 +178,18 @@ def _fetch_manifests_for_repo_url(repo_url: str) -> list[dict]:
                             "name": path,
                             "path": path,
                             "format": _detect_format_from_path(path),
-                            "download_url": download_url
+                            "download_url": download_url,
                         })
         else:
-            # High-performance fallback when GitHub API is rate-limited (403) or tree API fails
-            try:
-                # 1. Quick scrape of main repository HTML
-                html_resp = client.get(f"https://github.com/{owner}/{repo_name}", headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=True, timeout=3.0)
-                if html_resp.status_code == 200:
-                    pattern = rf"/{re.escape(owner)}/{re.escape(repo_name)}/blob/[^/]+/([^\"#\?]+)"
-                    for path in set(re.findall(pattern, html_resp.text)):
-                        if _is_manifest_file(path):
-                            manifests.append({
-                                "name": path,
-                                "path": path,
-                                "format": _detect_format_from_path(path),
-                                "download_url": f"https://raw.githubusercontent.com/{owner}/{repo_name}/{default_branch}/{path}"
-                            })
-            except Exception as e:
-                logger.warning(f"HTML fallback failed: {e}")
-
-            # 2. Fast concurrent probes for standard and monorepo locations
-            from concurrent.futures import ThreadPoolExecutor
             probes = [
                 "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
                 "requirements.txt", "poetry.lock", "pyproject.toml", "uv.lock",
                 "frontend/package.json", "frontend/package-lock.json",
                 "backend/requirements.txt", "client/package.json", "server/package.json",
-                "Cargo.toml", "go.mod", "pom.xml"
+                "Cargo.toml", "go.mod", "pom.xml",
             ]
-            existing_paths = {m["path"] for m in manifests}
 
             def check_probe(probe):
-                if probe in existing_paths:
-                    return None
                 for b in [default_branch, "main", "master"]:
                     raw_url = f"https://raw.githubusercontent.com/{owner}/{repo_name}/{b}/{probe}"
                     try:
@@ -184,28 +199,21 @@ def _fetch_manifests_for_repo_url(repo_url: str) -> list[dict]:
                                 "name": probe,
                                 "path": probe,
                                 "format": _detect_format_from_path(probe),
-                                "download_url": raw_url
+                                "download_url": raw_url,
                             }
                     except Exception:
                         pass
                 return None
 
             with ThreadPoolExecutor(max_workers=10) as ex:
-                probed_results = list(filter(None, ex.map(check_probe, probes)))
-                manifests.extend(probed_results)
+                manifests.extend(filter(None, ex.map(check_probe, probes)))
 
         return manifests
 
 
 def _fetch_manifest_content_for_repo_url(repo_url: str, path: str) -> dict:
-    if not repo_url or "github.com" not in repo_url:
-        raise HTTPException(status_code=400, detail="Invalid repository URL")
-
-    match = re.search(r"github\.com[:/]([^/]+)/([^/\.]+)", repo_url.strip())
-    if not match:
-        raise HTTPException(status_code=400, detail="Invalid GitHub repo URL")
-
-    owner, repo_name = match.group(1), match.group(2)
+    owner, repo_name = _parse_github_repo(repo_url)
+    clean_path = _validate_manifest_relpath(path)
 
     headers = {"Accept": "application/vnd.github.v3+json"}
     gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
@@ -218,36 +226,33 @@ def _fetch_manifest_content_for_repo_url(repo_url: str, path: str) -> dict:
         if repo_resp.status_code == 200:
             default_branch = repo_resp.json().get("default_branch", "main")
 
-        # Try raw usercontent across potential branch names (main, master, default_branch)
         candidate_branches = list(dict.fromkeys([default_branch, "main", "master"]))
         for b in candidate_branches:
-            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo_name}/{b}/{path}"
+            raw_url = f"https://raw.githubusercontent.com/{owner}/{repo_name}/{b}/{clean_path}"
             try:
                 raw_resp = client.get(raw_url)
                 if raw_resp.status_code == 200:
                     return {
-                        "path": path,
-                        "format": _detect_format_from_path(path),
-                        "content": raw_resp.text
+                        "path": clean_path,
+                        "format": _detect_format_from_path(clean_path),
+                        "content": raw_resp.text,
                     }
             except Exception:
                 pass
 
-        # Fallback to contents API
-        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/{path}"
+        api_url = f"https://api.github.com/repos/{owner}/{repo_name}/contents/{clean_path}"
         api_resp = client.get(api_url, headers=headers)
         if api_resp.status_code == 200:
-            import base64
             data = api_resp.json()
             raw_b64 = data.get("content", "")
             decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
             return {
-                "path": path,
-                "format": _detect_format_from_path(path),
-                "content": decoded
+                "path": clean_path,
+                "format": _detect_format_from_path(clean_path),
+                "content": decoded,
             }
 
-        raise HTTPException(status_code=404, detail=f"File {path} not found in repository")
+        raise HTTPException(status_code=404, detail=f"File {clean_path} not found in repository")
 
 
 # ==================== Endpoints ====================
@@ -255,46 +260,66 @@ def _fetch_manifest_content_for_repo_url(repo_url: str, path: str) -> dict:
 @router.post("", status_code=201)
 def create_project(
     req: ProjectCreateRequest,
+    principal: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    org = repo.get_organization(db, "org_default")
-    if not org:
-        org = repo.create_organization(db, "Default Organization", org_id="org_default")
+    org_id = principal["organization_id"]
+    if not repo.get_organization(db, org_id):
+        repo.create_organization(db, principal.get("organization", "Default Organization"), org_id=org_id)
 
     name = req.name.strip() if req.name else "Project"
     project = repo.create_project(
-        db, org.id, name, req.repo_url.strip() if req.repo_url else None, req.environment, req.criticality
+        db,
+        org_id,
+        name,
+        req.repo_url.strip() if req.repo_url else None,
+        req.environment,
+        req.criticality,
+        owner_id=principal["id"],
     )
     return _project_response(project)
 
 
 @router.post("/by-repo")
-def get_or_create_project_by_repo(req: ProjectCreateRequest, db: Session = Depends(get_db)):
-    """Find existing project by repo_url or create a new one automatically."""
+def get_or_create_project_by_repo(
+    req: ProjectCreateRequest,
+    principal: dict = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    """Find existing project by repo_url in caller's organization or create a new one."""
+    org_id = principal["organization_id"]
     clean_repo = req.repo_url.strip() if req.repo_url else ""
     if clean_repo:
-        projects = repo.list_projects(db)
+        projects = repo.list_projects(db, org_id=org_id)
         for p in projects:
             if p.repo_url and p.repo_url.strip().rstrip("/").lower() == clean_repo.rstrip("/").lower():
                 return _project_response(p)
 
-    org = repo.get_organization(db, "org_default")
-    if not org:
-        org = repo.create_organization(db, "Default Organization", org_id="org_default")
+    if not repo.get_organization(db, org_id):
+        repo.create_organization(db, principal.get("organization", "Default Organization"), org_id=org_id)
 
     name = req.name
     if not name or name == "New Project":
         name = clean_repo.strip("/").split("/")[-1].replace(".git", "") if clean_repo else "Project"
 
     project = repo.create_project(
-        db, org.id, name, clean_repo or None, req.environment, req.criticality
+        db,
+        org_id,
+        name,
+        clean_repo or None,
+        req.environment,
+        req.criticality,
+        owner_id=principal["id"],
     )
     return _project_response(project)
 
 
 @router.get("")
-def list_projects(db: Session = Depends(get_db)):
-    projects = repo.list_projects(db)
+def list_projects(
+    principal: dict = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    projects = repo.list_projects(db, org_id=principal["organization_id"])
     results = []
     for p in projects:
         p_dict = _project_response(p)
@@ -325,30 +350,39 @@ def list_projects(db: Session = Depends(get_db)):
 
 
 @router.get("/manifests-from-url")
-def get_manifests_from_url(repo_url: str):
-    """Dynamically fetch all manifest/SBOM files for ANY GitHub repository URL."""
+def get_manifests_from_url(
+    repo_url: str,
+    principal: dict = Depends(get_current_principal),
+):
+    """Fetch manifest/SBOM paths for a validated GitHub repository URL."""
+    _parse_github_repo(repo_url)
     try:
         manifests = _fetch_manifests_for_repo_url(repo_url)
         return {"repo_url": repo_url, "manifests": manifests}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error fetching manifests for URL {repo_url}: {e}")
         return {"repo_url": repo_url, "manifests": []}
 
 
 @router.get("/manifest-content-from-url")
-def get_manifest_content_from_url(repo_url: str, path: str):
-    """Fetch raw file content for ANY manifest from ANY repository URL."""
+def get_manifest_content_from_url(
+    repo_url: str,
+    path: str,
+    principal: dict = Depends(get_current_principal),
+):
+    """Fetch raw manifest content for a validated GitHub repository URL and path."""
     return _fetch_manifest_content_for_repo_url(repo_url, path)
 
 
 @router.get("/{project_id}")
-def get_project(project_id: str, db: Session = Depends(get_db)):
-    project = repo.get_project(db, project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail={
-            "code": "PROJECT_NOT_FOUND",
-            "message": f"Project {project_id} not found",
-        })
+def get_project(
+    project_id: str,
+    principal: dict = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    project = get_authorized_project(db, project_id, principal)
     scans = repo.list_scans(db, project_id)
     result = _project_response(project)
     result["total_scans"] = len(scans)
@@ -376,6 +410,8 @@ def get_project(project_id: str, db: Session = Depends(get_db)):
 
 
 def _find_local_repo_dir(project_name: str, repo_url: Optional[str] = None) -> Optional[str]:
+    if not settings.ENABLE_LOCAL_REPO_DISCOVERY:
+        return None
     scratch_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", ".."))
     names_to_try = [project_name]
     if repo_url:
@@ -385,9 +421,9 @@ def _find_local_repo_dir(project_name: str, repo_url: Optional[str] = None) -> O
         clean_name = repo_url.rstrip("/").split("/")[-1].replace(".git", "")
         names_to_try.append(clean_name)
     for n in names_to_try:
-        if n:
-            candidate = os.path.join(scratch_dir, n)
-            if os.path.isdir(candidate):
+        if n and "/" not in n and "\\" not in n and ".." not in n:
+            candidate = os.path.realpath(os.path.join(scratch_dir, n))
+            if os.path.commonpath([scratch_dir, candidate]) == scratch_dir and os.path.isdir(candidate):
                 return candidate
     return None
 
@@ -404,25 +440,25 @@ def _scan_local_manifests(local_dir: str) -> list[dict]:
                     "name": rel,
                     "path": rel,
                     "format": _detect_format_from_path(rel),
-                    "download_url": ""
+                    "download_url": "",
                 })
     return manifests
 
 
 @router.get("/{project_id}/manifests")
-def get_project_manifests(project_id: str, db: Session = Depends(get_db)):
+def get_project_manifests(
+    project_id: str,
+    principal: dict = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
     """Fetch available manifest files from the project's repository."""
-    project = repo.get_project(db, project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = get_authorized_project(db, project_id, principal)
 
     manifests = []
-    # 1. Local scratch repository check
     local_dir = _find_local_repo_dir(project.name, project.repo_url)
     if local_dir:
         manifests.extend(_scan_local_manifests(local_dir))
 
-    # 2. Remote GitHub repository check (if repo_url exists and not found locally or complementing)
     if project.repo_url and not manifests:
         try:
             gh_manifests = _fetch_manifests_for_repo_url(project.repo_url)
@@ -430,7 +466,6 @@ def get_project_manifests(project_id: str, db: Session = Depends(get_db)):
         except Exception as e:
             logger.error(f"Error fetching manifests for project {project_id}: {e}")
 
-    # Deduplicate by path
     seen = set()
     deduped = []
     for m in manifests:
@@ -442,19 +477,22 @@ def get_project_manifests(project_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/{project_id}/manifest-content")
-def get_manifest_content(project_id: str, path: str, db: Session = Depends(get_db)):
-    """Fetch raw content of a manifest file for the project."""
-    project = repo.get_project(db, project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+def get_manifest_content(
+    project_id: str,
+    path: str,
+    principal: dict = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    """Fetch raw content of a manifest file for the authorized project."""
+    project = get_authorized_project(db, project_id, principal)
+    clean_path = _validate_manifest_relpath(path)
 
-    # 1. Check local scratch repository
     local_dir = _find_local_repo_dir(project.name, project.repo_url)
     if local_dir:
         real_local = os.path.realpath(local_dir)
-        real_target = os.path.realpath(os.path.join(local_dir, path))
+        real_target = os.path.realpath(os.path.join(local_dir, clean_path))
         try:
-            is_inside = (os.path.commonpath([real_local, real_target]) == real_local)
+            is_inside = os.path.commonpath([real_local, real_target]) == real_local
         except ValueError:
             is_inside = False
 
@@ -462,16 +500,14 @@ def get_manifest_content(project_id: str, path: str, db: Session = Depends(get_d
             try:
                 with open(real_target, "r", encoding="utf-8", errors="replace") as f:
                     return {
-                        "path": path,
-                        "format": _detect_format_from_path(path),
-                        "content": f.read()
+                        "path": clean_path,
+                        "format": _detect_format_from_path(clean_path),
+                        "content": f.read(),
                     }
             except Exception as e:
                 logger.warning(f"Failed to read local manifest {real_target}: {e}")
 
-    # 3. Check remote GitHub repo
     if project.repo_url:
-        return _fetch_manifest_content_for_repo_url(project.repo_url, path)
+        return _fetch_manifest_content_for_repo_url(project.repo_url, clean_path)
 
-    raise HTTPException(status_code=404, detail=f"Manifest file {path} not found")
-
+    raise HTTPException(status_code=404, detail=f"Manifest file {clean_path} not found")
