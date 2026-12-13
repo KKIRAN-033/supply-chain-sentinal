@@ -135,9 +135,12 @@ export default function SecurityAIModal({
           <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-sentinel-card/40 border border-sentinel-border/70 text-xs">
             <div className="flex items-center gap-3 flex-wrap">
               <span className="flex items-center gap-1.5 text-gray-300">
-                <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
+                <span className={`w-2 h-2 rounded-full ${analysisResult?.fallback_used ? 'bg-amber-400' : 'bg-green-500 animate-pulse'}`}></span>
                 <span className="font-semibold text-gray-400 uppercase text-[10px] tracking-wider">Engine:</span>
-                <strong className="text-white font-mono">{analysisResult?.provider || 'Authoritative Security Core'}</strong>
+                <strong className="text-white font-mono">
+                  {analysisResult?.provider || 'Authoritative Security Core'}
+                  {analysisResult?.model ? ` (${analysisResult.model})` : ''}
+                </strong>
               </span>
 
               <span className="text-gray-600">|</span>
@@ -148,6 +151,21 @@ export default function SecurityAIModal({
                   {analysisResult?.status_label || 'DETERMINISTIC RESULT + AI GUIDANCE'}
                 </span>
               </span>
+
+              {analysisResult?.fallback_used && (
+                <span
+                  title={analysisResult.fallback_reason || 'Deterministic fallback used'}
+                  className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                >
+                  Fallback Active
+                </span>
+              )}
+              {analysisResult?.latency_ms != null && (
+                <span className="text-[10px] font-mono text-gray-400">
+                  {Math.round(analysisResult.latency_ms)} ms
+                  {analysisResult?.usage?.total_tokens ? ` · ${analysisResult.usage.total_tokens} tok` : ''}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-2">

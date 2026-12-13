@@ -9,6 +9,7 @@ class ScanCreateRequest(BaseModel):
     ecosystem: str = ""
     raw_content: str = ""
     source: str = "upload"
+    manifest_path: Optional[str] = None
 
 
 class ScanStatusResponse(BaseModel):

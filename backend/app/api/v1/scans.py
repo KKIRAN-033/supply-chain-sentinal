@@ -1,5 +1,6 @@
 """Scan API endpoints with RBAC, organization isolation, upload validation, and durable job queuing."""
 import os
+import re
 from typing import Optional
 
 import networkx as nx
@@ -12,6 +13,7 @@ from app.core.constants import SCAN_MESSAGES, SCAN_PROGRESS, ScanStatus
 from app.core.security import (
     assert_org_access,
     compute_sha256,
+    get_authorized_active_project,
     get_authorized_project,
     get_authorized_scan,
     get_current_principal,
@@ -20,13 +22,33 @@ from app.core.security import (
 )
 from app.db import repositories as repo
 from app.db.base import get_db
+from app.engine.ai.context import clean_fixed_versions, infer_component_ecosystem
 from app.engine.comparator import compare_scans
 from app.engine.explainability.service import ExplainabilityService
+from app.engine.intelligence.sync_service import get_intelligence_freshness_report
+from app.engine.intelligence.versioning import is_target_version_safe
 from app.engine.scoring.risk_engine import calculate_risk
 from app.engine.worker import execute_scan_job, scan_worker
 from app.schemas.scans import ScanCreateRequest
 
 router = APIRouter(tags=["scans"])
+
+_MANIFEST_PATH_RE = re.compile(r"^[A-Za-z0-9@._/\-]+$")
+
+
+def _sanitize_manifest_path(raw: Optional[str]) -> Optional[str]:
+    """Validate optional manifest_path against traversal/control characters while preserving directory paths."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return None
+    if ".." in cleaned.split("/") or len(cleaned) > 300 or not _MANIFEST_PATH_RE.fullmatch(cleaned):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_MANIFEST_PATH", "message": "Invalid manifest_path format"},
+        )
+    return cleaned
 
 
 @router.post("/projects/{project_id}/scans", status_code=202)
@@ -38,7 +60,7 @@ def create_scan(
     db: Session = Depends(get_db),
 ):
     """Create and enqueue a durable scan job. Returns 202 immediately."""
-    project = get_authorized_project(db, project_id, principal)
+    project = get_authorized_active_project(db, project_id, principal)
 
     if not req.raw_content or not req.raw_content.strip():
         raise HTTPException(
@@ -71,6 +93,8 @@ def create_scan(
         )
 
     sbom_hash = compute_sha256(content_bytes)
+    safe_manifest_path = _sanitize_manifest_path(getattr(req, "manifest_path", None))
+    initial_provenance = {"manifest_path": safe_manifest_path} if safe_manifest_path else None
 
     scan = repo.create_scan(
         db,
@@ -80,6 +104,7 @@ def create_scan(
         source=req.source,
         sbom_hash=sbom_hash,
         created_by=principal["id"],
+        provenance=initial_provenance,
     )
 
     repo.create_scan_job(
@@ -192,6 +217,7 @@ def get_scan_report(
             "spec_version": getattr(scan, "spec_version", None),
             "serial_number": getattr(scan, "serial_number", None),
         },
+        "intelligence_provenance": getattr(scan, "intelligence_provenance", None),
         "findings": [_finding_response(f) for f in findings],
         "components": [_component_response(c) for c in components],
         "dependencies": [{"parent": d.parent_purl, "child": d.child_purl} for d in deps],
@@ -289,7 +315,12 @@ def get_project_dependencies(
             }
         )
 
-    return {"nodes": nodes, "edges": edges}
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "edge_count": len(deps),
+        "relationship_evidence": "AVAILABLE" if deps else "UNAVAILABLE",
+    }
 
 
 def _finding_response(f) -> dict:
@@ -484,10 +515,13 @@ def simulate_remediation(
     principal: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    """Deterministic What-If simulator: calculates projected risk if a component is upgraded or removed."""
+    """Hypothetical What-If simulator: validates target versions against each finding's constraints without mutating scan state."""
     scan, _ = get_authorized_scan(db, scan_id, principal)
 
     findings = repo.get_findings(db, scan_id)
+    components = repo.get_components(db, scan_id)
+    comp_by_purl = {c.purl: c for c in components if c.purl}
+    comp_by_name = {c.name.lower(): c for c in components if c.name}
     orig_score = scan.overall_score or 0.0
 
     comp_findings = [
@@ -498,19 +532,65 @@ def simulate_remediation(
     ]
 
     mitigated = []
+    unmitigated_details = []
     remaining = []
+    action_norm = (req.action or "").strip().lower()
 
-    if req.action == "remove":
-        mitigated = comp_findings
+    if action_norm == "remove":
+        mitigated = list(comp_findings)
         remaining = [f for f in findings if f not in comp_findings]
-    elif req.action in ("upgrade", "replace"):
+    elif action_norm in ("upgrade", "replace"):
+        target_ver = (req.target_version or "").strip() if req.target_version else None
         for f in findings:
-            if f in comp_findings:
+            if f not in comp_findings:
+                remaining.append(f)
+                continue
+
+            if not target_ver:
+                reason = "Target version is required to verify whether an upgrade mitigates this finding."
+                remaining.append(f)
+                unmitigated_details.append(
+                    {
+                        "finding_id": f.id,
+                        "title": f.title,
+                        "cve_id": f.cve_id,
+                        "reason": reason,
+                    }
+                )
+                continue
+
+            ev = f.evidence if isinstance(f.evidence, dict) else {}
+            comp_obj = comp_by_purl.get(f.component_purl) or (
+                comp_by_name.get(f.component_name.lower()) if f.component_name else None
+            )
+            eco = infer_component_ecosystem(
+                f.component_purl or (comp_obj.purl if comp_obj else None),
+                (comp_obj.ecosystem if comp_obj else None) or ev.get("ecosystem"),
+                scan.input_format,
+            )
+            affected_ranges = ev.get("affected_versions") or []
+            fixed_versions = clean_fixed_versions(ev.get("fixed_versions") or [])
+            safe, reason = is_target_version_safe(target_ver, affected_ranges, fixed_versions, eco)
+            if safe:
                 mitigated.append(f)
             else:
                 remaining.append(f)
+                unmitigated_details.append(
+                    {
+                        "finding_id": f.id,
+                        "title": f.title,
+                        "cve_id": f.cve_id,
+                        "reason": reason,
+                    }
+                )
     else:
-        remaining = findings
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_SIMULATION_ACTION",
+                "message": "Action must be one of: upgrade, remove, replace",
+            },
+        )
 
     remaining_dicts = [
         {
@@ -530,7 +610,12 @@ def simulate_remediation(
 
     return {
         "scan_id": scan_id,
-        "action": req.action,
+        "is_hypothetical": True,
+        "simulation_notice": (
+            "HYPOTHETICAL SIMULATION ONLY: Persisted scan findings and dependencies were NOT modified. "
+            "Re-scan updated manifests to verify actual remediation."
+        ),
+        "action": action_norm,
         "component_purl": req.component_purl,
         "target_version": req.target_version,
         "original_score": orig_score,
@@ -538,12 +623,16 @@ def simulate_remediation(
         "risk_delta": delta,
         "mitigated_count": len(mitigated),
         "mitigated_findings": [f.title for f in mitigated],
+        "unmitigated_count": len(unmitigated_details),
+        "unmitigated_findings": unmitigated_details,
         "remaining_count": len(remaining),
         "projected_risk_level": sim_result["risk_level"],
         "projected_metrics": sim_result["metrics_breakdown"],
         "explanation": (
-            f"Simulating {req.action} on {req.component_purl} resolves {len(mitigated)} finding(s), "
-            f"moving risk score from {orig_score} to {proj_score} ({delta:+0.1f} pts)."
+            f"Hypothetical {action_norm} on {req.component_purl}"
+            + (f" to {req.target_version}" if req.target_version else "")
+            + f" mitigates {len(mitigated)} finding(s) and leaves {len(unmitigated_details)} component finding(s) unresolved, "
+            f"projecting risk score from {orig_score} to {proj_score} ({delta:+0.1f} pts)."
         ),
     }
 
@@ -554,7 +643,7 @@ def get_attack_paths(
     principal: dict = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    """Compute deterministic graph attack paths from application entry down to vulnerable dependencies."""
+    """Compute deterministic graph attack paths from verified dependency edges."""
     get_authorized_scan(db, scan_id, principal)
 
     components = repo.get_components(db, scan_id)
@@ -562,7 +651,24 @@ def get_attack_paths(
     findings = repo.get_findings(db, scan_id)
 
     if not components or not findings:
-        return {"paths": [], "total_paths": 0}
+        return {
+            "paths": [],
+            "total_paths": 0,
+            "edge_count": len(dependencies),
+            "relationship_evidence": "AVAILABLE" if dependencies else "UNAVAILABLE",
+        }
+
+    if not dependencies:
+        return {
+            "paths": [],
+            "total_paths": 0,
+            "edge_count": 0,
+            "relationship_evidence": "UNAVAILABLE",
+            "message": (
+                "Dependency relationship edges are unavailable in this scan; "
+                "root-to-leaf attack paths cannot be verified."
+            ),
+        }
 
     G = nx.DiGraph()
     comp_map = {c.purl: c for c in components}
@@ -573,7 +679,13 @@ def get_attack_paths(
     for d in dependencies:
         G.add_edge(d.parent_purl, d.child_purl)
 
-    roots = [c.purl for c in components if c.is_direct or G.in_degree(c.purl) == 0]
+    roots = [
+        c.purl
+        for c in components
+        if (c.scope == "root" or c.is_direct or G.out_degree(c.purl) > 0) and G.in_degree(c.purl) == 0
+    ]
+    if not roots:
+        roots = [c.purl for c in components if c.is_direct]
 
     paths = []
     path_id = 1
@@ -633,7 +745,12 @@ def get_attack_paths(
                 break
 
     paths.sort(key=lambda p: p["score"], reverse=True)
-    return {"paths": paths, "total_paths": len(paths)}
+    return {
+        "paths": paths,
+        "total_paths": len(paths),
+        "edge_count": len(dependencies),
+        "relationship_evidence": "AVAILABLE",
+    }
 
 
 @router.get("/monitoring/{project_id}/status")
@@ -642,12 +759,30 @@ def get_monitoring_status(
     principal: dict = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    """Retrieve continuous monitoring status for an authorized project."""
+    """Retrieve continuous monitoring health (worker heartbeat + intelligence freshness) for a project."""
     project = get_authorized_project(db, project_id, principal)
 
     scans = repo.list_scans(db, project_id)
     policies = repo.get_policies(db, project_id)
     audit_logs = repo.get_audit_logs(db, org_id=principal["organization_id"], project_id=project_id, limit=25)
+    worker_status = scan_worker.get_status()
+    intelligence_status = get_intelligence_freshness_report(db)
+
+    worker_alive = bool(worker_status.get("worker_alive", False) or worker_status.get("active", False))
+    has_scan_history = len(scans) > 0
+    sync_degraded = bool(worker_status.get("last_error")) or any(
+        s.get("freshness") in ("DEGRADED", "UNAVAILABLE")
+        for s in (intelligence_status.get("sources") or [])
+    )
+
+    if worker_alive and sync_degraded:
+        status_label = "Worker Active (Intelligence Degraded)"
+    elif worker_alive:
+        status_label = "Continuous Monitoring Worker Active"
+    elif has_scan_history:
+        status_label = "Historical Scans Only (Background Worker Inactive)"
+    else:
+        status_label = "Monitoring Worker Inactive (No Scan History)"
 
     recent_events = [
         {
@@ -663,11 +798,16 @@ def get_monitoring_status(
     return {
         "project_id": project_id,
         "project_name": project.name,
-        "is_active": len(scans) > 0,
-        "status_label": "Continuous Monitoring Active" if scans else "Monitoring configured but not active",
+        "is_active": worker_alive,
+        "worker_alive": worker_alive,
+        "has_scan_history": has_scan_history,
+        "historical_scans_count": len(scans),
+        "status_label": status_label,
         "last_scan_at": str(scans[0].created_at) if scans else None,
         "total_scans": len(scans),
         "active_policies": len([p for p in policies if p.is_active]),
         "monitored_ecosystems": list({s.input_format for s in scans if s.input_format}),
+        "worker_status": worker_status,
+        "intelligence_status": intelligence_status,
         "recent_events": recent_events,
     }

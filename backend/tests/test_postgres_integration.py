@@ -34,15 +34,19 @@ from app.db.models import (  # noqa: E402
     Component,
     Dependency,
     Finding,
+    IntelligenceSourceState,
+    IntelligenceTargetedCheck,
     Project,
     RiskHistory,
     Scan,
     ScanJob,
     User,
     UserSession,
+    VulnerabilityAdvisory,
 )
 from app.engine import orchestrator as orch_mod  # noqa: E402
 from app.engine import worker as worker_mod  # noqa: E402
+from app.engine.intelligence.base import VulnerabilityRecord  # noqa: E402
 
 
 PG_TEST_URL = (os.environ.get("SCS_TEST_POSTGRES_URL") or "").strip()
@@ -231,3 +235,244 @@ def test_pg_lease_fencing_heartbeat_crash_recovery_and_idempotency(pg_db_env):
         verify_db.rollback()
     finally:
         verify_db.close()
+
+
+def test_pg_targeted_checks_migration_concurrent_upserts_ttl_and_cve_cna(pg_db_env, monkeypatch):
+    """Verify PostgreSQL additive migration, uq_targeted_check_source_id, concurrent upserts, TTL expiry, and cve_cna registration."""
+    import httpx
+    from datetime import datetime, timezone
+    from sqlalchemy import inspect
+    from app.engine.intelligence.local import LocalProvider
+    from app.engine.intelligence.sync_service import enrich_scan_with_intelligence
+    from app.schemas.components import CanonicalComponent
+
+    pg_engine, _ = pg_db_env
+
+    # Simulate an existing PostgreSQL schema before targeted-checks, cve_cna, and server DEFAULT 0 upgrade
+    with pg_engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS intelligence_targeted_checks"))
+        conn.execute(text("DELETE FROM intelligence_source_states WHERE source = 'cve_cna'"))
+        conn.execute(text("ALTER TABLE intelligence_source_states ALTER COLUMN lease_generation DROP DEFAULT"))
+        conn.execute(
+            text(
+                "INSERT INTO intelligence_source_states "
+                "(source, enabled, status, sync_interval_seconds, source_cursor, lease_generation) "
+                "VALUES ('ghsa', TRUE, 'FRESH', 900, '2026-12-01T00:00:00Z', 4) "
+                "ON CONFLICT (source) DO UPDATE SET "
+                "source_cursor = EXCLUDED.source_cursor, lease_generation = EXCLUDED.lease_generation"
+            )
+        )
+
+    db_base.init_db(pg_engine)
+    insp = inspect(pg_engine)
+    assert "intelligence_targeted_checks" in set(insp.get_table_names())
+    pg_uqs = [u["column_names"] for u in insp.get_unique_constraints("intelligence_targeted_checks")]
+    pg_idx_names = {i["name"] for i in insp.get_indexes("intelligence_targeted_checks")}
+    assert ["source", "identifier"] in pg_uqs or "uq_targeted_check_source_id" in pg_idx_names
+
+    src_cols = {c["name"]: c for c in insp.get_columns("intelligence_source_states")}
+    assert src_cols["lease_generation"]["nullable"] is False
+    assert src_cols["lease_generation"].get("default") is not None
+
+    # Verify additive migration added DEFAULT 0 while preserving NOT NULL constraint cleanly
+    with pg_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO intelligence_source_states (source, enabled, status, sync_interval_seconds) "
+                "VALUES ('tmp_default_chk', TRUE, 'STALE', 900)"
+            )
+        )
+        assert conn.execute(
+            text("SELECT lease_generation FROM intelligence_source_states WHERE source = 'tmp_default_chk'")
+        ).scalar() == 0
+        conn.execute(text("DELETE FROM intelligence_source_states WHERE source = 'tmp_default_chk'"))
+
+    with pytest.raises(IntegrityError):
+        with pg_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO intelligence_source_states (source, enabled, status, sync_interval_seconds, lease_generation) "
+                    "VALUES ('tmp_null_chk', TRUE, 'STALE', 900, NULL)"
+                )
+            )
+
+    db = db_base.SessionLocal()
+    try:
+        # Verify cve_cna registered cleanly while existing ghsa cursor & lease_generation remain preserved
+        states = {s.source: s for s in db.query(IntelligenceSourceState).all()}
+        assert "cve_cna" in states
+        assert states["ghsa"].source_cursor == "2026-12-01T00:00:00Z"
+        assert states["ghsa"].lease_generation == 4
+
+        # Direct duplicate insert on (source, identifier) must fail with IntegrityError
+        db.add(
+            IntelligenceTargetedCheck(
+                id="tch_pg_dup_1",
+                source="ghsa",
+                identifier="GHSA-PGUP-0001-0001",
+                check_status="FOUND",
+            )
+        )
+        db.commit()
+        db.add(
+            IntelligenceTargetedCheck(
+                id="tch_pg_dup_2",
+                source="ghsa",
+                identifier="GHSA-PGUP-0001-0001",
+                check_status="NOT_FOUND",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+    finally:
+        db.close()
+
+    # Concurrent upserts via threads against PostgreSQL
+    barrier = threading.Barrier(8)
+
+    def _pg_worker(idx: int) -> None:
+        wdb = db_base.SessionLocal()
+        try:
+            barrier.wait(timeout=5.0)
+            repo.ensure_intelligence_source_states(wdb)
+            repo.record_targeted_check_results(
+                wdb,
+                [
+                    {
+                        "source": "cve_cna",
+                        "identifier": "CVE-2099-7001",
+                        "check_status": "FOUND",
+                        "source_updated_at": datetime(2026, 10, 15, 0, 0, 0),
+                    }
+                ],
+            )
+            repo.upsert_normalized_advisories(
+                wdb,
+                [
+                    VulnerabilityRecord(
+                        cve_id="CVE-2099-7001",
+                        source_advisory_id="CVE-2099-7001",
+                        ecosystem="npm",
+                        package_name="acme-pg-conc",
+                        severity="HIGH",
+                        fixed_versions=[f"2.0.{idx}"],
+                        source="cve_cna",
+                        source_updated_at=datetime(2026, 10, 10 + idx, 0, 0, 0),
+                    )
+                ],
+            )
+        finally:
+            wdb.close()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_pg_worker, range(8)))
+
+    chk_db = db_base.SessionLocal()
+    try:
+        assert chk_db.query(IntelligenceTargetedCheck).filter(
+            IntelligenceTargetedCheck.source == "cve_cna",
+            IntelligenceTargetedCheck.identifier == "CVE-2099-7001",
+        ).count() == 1
+        advs = chk_db.query(VulnerabilityAdvisory).filter(
+            VulnerabilityAdvisory.source == "cve_cna",
+            VulnerabilityAdvisory.cve_id == "CVE-2099-7001",
+        ).all()
+        assert len(advs) == 1
+        assert advs[0].fixed_versions == ["2.0.7"]
+    finally:
+        chk_db.close()
+
+    # Targeted check caching + TTL expiration test on PostgreSQL
+    monkeypatch.setattr(LocalProvider, "get_vulnerabilities", lambda self, ecosystem, name, version: [])
+    monkeypatch.setattr(settings, "ENABLE_OSV", True)
+    monkeypatch.setattr(settings, "ENABLE_GHSA", True)
+    monkeypatch.setattr(settings, "ENABLE_NVD", False)
+    monkeypatch.setattr(settings, "ENABLE_CVE_CNA", False)
+    monkeypatch.setattr(settings, "GITHUB_TOKEN", "pg-ghsa-tok")
+    monkeypatch.setattr(settings, "TARGETED_REFRESH_TTL_SECONDS", 900)
+
+    calls = []
+    outage_mode = {"fail_ghsa": False}
+
+    class _FakeHttpClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None, params=None, headers=None, **kw):
+            calls.append(url)
+            if url.endswith("/querybatch"):
+                return httpx.Response(200, json={"results": [{"vulns": [{"id": "GHSA-PG01-0001-0001", "modified": "2026-10-01T00:00:00Z"}]}]}, request=httpx.Request("POST", url))
+            if "api.github.com/graphql" in url:
+                if outage_mode["fail_ghsa"]:
+                    raise httpx.ReadTimeout("PG simulated GHSA timeout")
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "securityAdvisory": {
+                                "ghsaId": "GHSA-PG01-0001-0001",
+                                "summary": "PG test",
+                                "severity": "HIGH",
+                                "publishedAt": "2026-09-01T00:00:00Z",
+                                "updatedAt": "2026-10-01T00:00:00Z",
+                                "withdrawnAt": None,
+                                "identifiers": [{"type": "CVE", "value": "CVE-2099-7002"}],
+                                "references": [],
+                                "vulnerabilities": {"nodes": [{"package": {"ecosystem": "NPM", "name": "acme-pg-ttl"}, "vulnerableVersionRange": "< 3.0.0", "firstPatchedVersion": {"identifier": "3.0.0"}}]},
+                            }
+                        }
+                    },
+                    request=httpx.Request("POST", url),
+                )
+            return httpx.Response(404, json={}, request=httpx.Request("POST", url))
+
+        def get(self, url, params=None, headers=None, **kw):
+            calls.append(url)
+            if "/vulns/" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "GHSA-PG01-0001-0001",
+                        "modified": "2026-10-01T00:00:00Z",
+                        "aliases": ["CVE-2099-7002"],
+                        "database_specific": {"severity": "HIGH"},
+                        "affected": [{"package": {"ecosystem": "npm", "name": "acme-pg-ttl"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "1.0.0"}, {"fixed": "3.0.0"}]}]}],
+                    },
+                    request=httpx.Request("GET", url),
+                )
+            return httpx.Response(404, json={}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "Client", _FakeHttpClient)
+    comp = CanonicalComponent(name="acme-pg-ttl", version="1.5.0", ecosystem="npm", purl="pkg:npm/acme-pg-ttl@1.5.0", scope="runtime", is_direct=True)
+
+    scan_db = db_base.SessionLocal()
+    try:
+        f1, _ = enrich_scan_with_intelligence(scan_db, [comp])
+        assert f1[0]["evidence"]["source_coverage"]["source_check_states"]["ghsa"] == "LIVE_FOUND"
+
+        calls.clear()
+        f2, _ = enrich_scan_with_intelligence(scan_db, [comp])
+        assert not any("api.github.com" in u for u in calls)
+        assert f2[0]["evidence"]["source_coverage"]["source_check_states"]["ghsa"] == "CACHED_FOUND"
+
+        # Expire TTL on PostgreSQL and simulate GHSA timeout -> ERROR_STALE_CACHE (never confirmed!)
+        exp_dt = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=2)
+        scan_db.query(IntelligenceTargetedCheck).filter(IntelligenceTargetedCheck.source == "ghsa").update({IntelligenceTargetedCheck.last_checked_at: exp_dt})
+        scan_db.query(VulnerabilityAdvisory).filter(VulnerabilityAdvisory.source == "ghsa").update({VulnerabilityAdvisory.last_validated_at: exp_dt, VulnerabilityAdvisory.last_fetched_at: exp_dt})
+        scan_db.commit()
+
+        outage_mode["fail_ghsa"] = True
+        f3, _ = enrich_scan_with_intelligence(scan_db, [comp])
+        cov3 = f3[0]["evidence"]["source_coverage"]
+        assert cov3["coverage_complete"] is False
+        assert cov3["source_check_states"]["ghsa"] == "ERROR_STALE_CACHE"
+        assert "ghsa" in cov3["missing_sources"]
+    finally:
+        scan_db.close()

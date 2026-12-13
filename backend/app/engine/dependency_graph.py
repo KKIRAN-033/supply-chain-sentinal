@@ -197,7 +197,17 @@ class DependencyGraph:
         return visited
 
     def get_blast_radius(self, purl: str) -> dict:
-        """Calculate blast radius for a vulnerable component."""
+        """Calculate blast radius for a vulnerable component strictly from observed graph edges."""
+        has_edges = self.number_of_edges() > 0
+        if not has_edges:
+            return {
+                "component": purl,
+                "direct_dependents": 0,
+                "transitive_dependents": 0,
+                "affected_dependents": 0,
+                "affected_purls": [],
+                "relationship_evidence": "UNAVAILABLE",
+            }
         dependents = self.get_transitive_dependents(purl)
         direct_dependents = self.get_dependents(purl)
 
@@ -207,6 +217,7 @@ class DependencyGraph:
             "transitive_dependents": len(dependents),
             "affected_dependents": len(dependents),
             "affected_purls": list(dependents),
+            "relationship_evidence": "AVAILABLE",
         }
 
     def get_all_edges(self) -> list[dict]:

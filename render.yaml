@@ -6,13 +6,13 @@ services:
   - type: web
     name: sentinel-backend
     runtime: python
-    region: oregon
+    region: singapore
     plan: starter
     branch: main
     buildCommand: cd backend && pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: cd backend && uvicorn main:app --host 0.0.0.0 --port $PORT --workers 2
+    startCommand: cd backend && python -m app.db.init_schema && SCS_SKIP_STARTUP_INIT_DB=1 uvicorn main:app --host 0.0.0.0 --port $PORT --workers 2
     healthCheckPath: /health/ready
-    autoDeploy: true
+    autoDeployTrigger: commit
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.10

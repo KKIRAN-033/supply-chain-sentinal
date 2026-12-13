@@ -8,11 +8,13 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.security import (
+    ensure_utc,
+    get_authorized_active_project,
     get_authorized_project,
     get_current_principal,
     require_roles,
@@ -31,6 +33,24 @@ _VALID_ENVS = {"production", "staging", "development"}
 _VALID_CRITS = {"critical", "high", "medium", "low"}
 
 
+def _validate_repo_url_value(v: Optional[str]) -> Optional[str]:
+    if not v:
+        return None
+    val = v.strip()
+    if not val:
+        return None
+    lower = val.lower()
+    if lower.startswith(("javascript:", "data:", "file:", "vbscript:")):
+        raise ValueError("Invalid URL scheme")
+    if not (lower.startswith("http://") or lower.startswith("https://") or lower.startswith("git@")):
+        raise ValueError("Repository URL must use https://, http://, or git@")
+    if lower.startswith(("http://", "https://")) and not re.match(r"^https?://[^\s/]+", val):
+        raise ValueError("Repository URL must include a valid host")
+    if lower.startswith("git@") and not re.match(r"^git@[^\s:]+:[^\s]+$", val):
+        raise ValueError("Repository git@ URL must follow git@host:owner/repo format")
+    return val
+
+
 class ProjectCreateRequest(BaseModel):
     name: str = ""
     repo_url: Optional[str] = None
@@ -40,17 +60,7 @@ class ProjectCreateRequest(BaseModel):
     @field_validator("repo_url")
     @classmethod
     def validate_repo_url(cls, v: Optional[str]) -> Optional[str]:
-        if not v:
-            return None
-        val = v.strip()
-        if not val:
-            return None
-        lower = val.lower()
-        if lower.startswith(("javascript:", "data:", "file:", "vbscript:")):
-            raise ValueError("Invalid URL scheme")
-        if not (lower.startswith("http://") or lower.startswith("https://") or lower.startswith("git@")):
-            raise ValueError("Repository URL must use https://, http://, or git@")
-        return val
+        return _validate_repo_url_value(v)
 
     @field_validator("environment")
     @classmethod
@@ -65,7 +75,54 @@ class ProjectCreateRequest(BaseModel):
         return val if val in _VALID_CRITS else "medium"
 
 
+class ProjectUpdateRequest(BaseModel):
+    """Strict partial update schema allowing only name, repo_url, environment, and criticality."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = None
+    repo_url: Optional[str] = None
+    environment: Optional[str] = None
+    criticality: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: Optional[str]) -> str:
+        if v is None or not isinstance(v, str):
+            raise ValueError("Project name must be a non-empty string")
+        cleaned = v.strip()
+        if not cleaned or len(cleaned) > 255:
+            raise ValueError("Project name must be between 1 and 255 characters")
+        return cleaned
+
+    @field_validator("repo_url")
+    @classmethod
+    def validate_repo_url(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_repo_url_value(v)
+
+    @field_validator("environment")
+    @classmethod
+    def validate_environment(cls, v: Optional[str]) -> str:
+        if v is None or not isinstance(v, str):
+            raise ValueError(f"Environment must be one of {sorted(_VALID_ENVS)}")
+        val = v.strip().lower()
+        if val not in _VALID_ENVS:
+            raise ValueError(f"Environment must be one of {sorted(_VALID_ENVS)}")
+        return val
+
+    @field_validator("criticality")
+    @classmethod
+    def validate_criticality(cls, v: Optional[str]) -> str:
+        if v is None or not isinstance(v, str):
+            raise ValueError(f"Criticality must be one of {sorted(_VALID_CRITS)}")
+        val = v.strip().lower()
+        if val not in _VALID_CRITS:
+            raise ValueError(f"Criticality must be one of {sorted(_VALID_CRITS)}")
+        return val
+
+
 def _project_response(project) -> dict:
+    archived_at = getattr(project, "archived_at", None)
     return {
         "id": project.id,
         "name": project.name,
@@ -75,7 +132,35 @@ def _project_response(project) -> dict:
         "organization_id": getattr(project, "organization_id", "org_default"),
         "owner_id": getattr(project, "owner_id", None),
         "created_at": str(project.created_at),
+        "archived_at": ensure_utc(archived_at).isoformat() if archived_at is not None else None,
     }
+
+
+def _serialize_project_with_scans(db: Session, project) -> dict:
+    p_dict = _project_response(project)
+    scans = repo.list_scans(db, project.id)
+    p_dict["total_scans"] = len(scans)
+    p_dict["scans"] = [
+        {
+            "id": s.id,
+            "status": s.status,
+            "overall_score": s.overall_score,
+            "risk_level": s.risk_level,
+            "confidence": s.confidence,
+            "data_quality": s.data_quality,
+            "policy_decision": s.policy_decision,
+            "total_components": s.total_components,
+            "vulnerable_count": s.vulnerable_count,
+            "suspicious_count": s.suspicious_count,
+            "outdated_count": s.outdated_count,
+            "input_format": s.input_format,
+            "created_at": str(s.created_at),
+        }
+        for s in scans
+    ]
+    if scans:
+        p_dict["latest_scan"] = p_dict["scans"][0]
+    return p_dict
 
 
 def _parse_github_repo(repo_url: str) -> tuple[str, str]:
@@ -319,34 +404,18 @@ def list_projects(
     principal: dict = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    projects = repo.list_projects(db, org_id=principal["organization_id"])
-    results = []
-    for p in projects:
-        p_dict = _project_response(p)
-        scans = repo.list_scans(db, p.id)
-        p_dict["total_scans"] = len(scans)
-        p_dict["scans"] = [
-            {
-                "id": s.id,
-                "status": s.status,
-                "overall_score": s.overall_score,
-                "risk_level": s.risk_level,
-                "confidence": s.confidence,
-                "data_quality": s.data_quality,
-                "policy_decision": s.policy_decision,
-                "total_components": s.total_components,
-                "vulnerable_count": s.vulnerable_count,
-                "suspicious_count": s.suspicious_count,
-                "outdated_count": s.outdated_count,
-                "input_format": s.input_format,
-                "created_at": str(s.created_at),
-            }
-            for s in scans
-        ]
-        if scans:
-            p_dict["latest_scan"] = p_dict["scans"][0]
-        results.append(p_dict)
-    return results
+    projects = repo.list_projects(db, org_id=principal["organization_id"], archived=False)
+    return [_serialize_project_with_scans(db, p) for p in projects]
+
+
+@router.get("/archived")
+def list_archived_projects(
+    principal: dict = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    """Return archived projects belonging strictly to the caller's organization."""
+    projects = repo.list_projects(db, org_id=principal["organization_id"], archived=True)
+    return [_serialize_project_with_scans(db, p) for p in projects]
 
 
 @router.get("/manifests-from-url")
@@ -383,30 +452,97 @@ def get_project(
     db: Session = Depends(get_db),
 ):
     project = get_authorized_project(db, project_id, principal)
-    scans = repo.list_scans(db, project_id)
-    result = _project_response(project)
-    result["total_scans"] = len(scans)
-    result["scans"] = [
-        {
-            "id": s.id,
-            "status": s.status,
-            "overall_score": s.overall_score,
-            "risk_level": s.risk_level,
-            "confidence": s.confidence,
-            "data_quality": s.data_quality,
-            "policy_decision": s.policy_decision,
-            "total_components": s.total_components,
-            "vulnerable_count": s.vulnerable_count,
-            "suspicious_count": s.suspicious_count,
-            "outdated_count": s.outdated_count,
-            "input_format": s.input_format,
-            "created_at": str(s.created_at),
-        }
-        for s in scans
-    ]
-    if scans:
-        result["latest_scan"] = result["scans"][0]
-    return result
+    return _serialize_project_with_scans(db, project)
+
+
+@router.patch("/{project_id}")
+def update_project(
+    project_id: str,
+    req: ProjectUpdateRequest,
+    principal: dict = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    """Partially update an active project (name, repo_url, environment, criticality)."""
+    project = get_authorized_active_project(db, project_id, principal)
+
+    updates = {
+        field: getattr(req, field)
+        for field in ("name", "repo_url", "environment", "criticality")
+        if field in req.model_fields_set
+    }
+    if not updates:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "EMPTY_UPDATE",
+                "message": "At least one updatable field (name, repo_url, environment, criticality) must be provided.",
+            },
+        )
+
+    updated = repo.update_project(db, project, updates=updates, actor_user_id=principal["id"])
+    if updated is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "PROJECT_ARCHIVED",
+                "message": "Archived projects cannot be updated. Restore the project first.",
+            },
+        )
+    return _project_response(updated)
+
+
+@router.delete("/{project_id}")
+def archive_project(
+    project_id: str,
+    principal: dict = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    """Soft-archive a project by setting archived_at without deleting any historical data."""
+    project = get_authorized_project(db, project_id, principal)
+    if getattr(project, "archived_at", None) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "PROJECT_ALREADY_ARCHIVED", "message": "Project is already archived."},
+        )
+
+    archived = repo.archive_project(db, project, actor_user_id=principal["id"])
+    if archived is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "PROJECT_ALREADY_ARCHIVED", "message": "Project is already archived."},
+        )
+    return {
+        "status": "archived",
+        "message": f"Project '{archived.name}' archived successfully.",
+        "project": _project_response(archived),
+    }
+
+
+@router.post("/{project_id}/restore")
+def restore_project(
+    project_id: str,
+    principal: dict = Depends(require_roles("admin", "analyst")),
+    db: Session = Depends(get_db),
+):
+    """Restore a previously archived project by clearing archived_at."""
+    project = get_authorized_project(db, project_id, principal)
+    if getattr(project, "archived_at", None) is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "PROJECT_NOT_ARCHIVED", "message": "Project is already active and not archived."},
+        )
+
+    restored = repo.restore_project(db, project, actor_user_id=principal["id"])
+    if restored is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "PROJECT_NOT_ARCHIVED", "message": "Project is already active and not archived."},
+        )
+    return {
+        "status": "restored",
+        "message": f"Project '{restored.name}' restored successfully.",
+        "project": _project_response(restored),
+    }
 
 
 def _find_local_repo_dir(project_name: str, repo_url: Optional[str] = None) -> Optional[str]:

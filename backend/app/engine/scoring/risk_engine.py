@@ -26,7 +26,7 @@ CATEGORY_WEIGHTS = {
 
 # Threat categories whose confirmed severity must never be diluted by zeros elsewhere
 _THREAT_CATEGORIES = {"VULNERABILITY", "BEHAVIORAL", "TYPOSQUATTING", "REPUTATION"}
-_VERIFIED_VULN_SOURCES = {"local", "osv", "ghsa", "nvd", "cisa_kev"}
+_VERIFIED_VULN_SOURCES = {"local", "osv", "ghsa", "nvd", "cisa_kev", "cve_cna"}
 _VERIFIED_MALICIOUS_SOURCES = {"reputation_db", "osv", "ghsa"}
 _CONFIRMED_CONFIDENCE_THRESHOLD = 0.75
 _VERIFIED_HEURISTIC_CONFIDENCE_THRESHOLD = 0.85
@@ -62,15 +62,16 @@ def _compute_threat_floor(findings: list[dict]) -> float:
             continue
 
         is_kev = bool(evidence.get("is_kev") or f.get("is_kev"))
+        src_tokens = {s.strip() for s in source.split(",") if s.strip()}
         is_confirmed_malicious = (
             category == "REPUTATION"
             and rep_status == "malicious"
-            and (source in _VERIFIED_MALICIOUS_SOURCES or explicitly_verified is True)
+            and (bool(src_tokens & _VERIFIED_MALICIOUS_SOURCES) or explicitly_verified is True)
             and conf >= _CONFIRMED_CONFIDENCE_THRESHOLD
         )
         is_verified_kev = (
             is_kev
-            and (source in _VERIFIED_VULN_SOURCES or bool(cve_id) or explicitly_verified is True)
+            and (bool(src_tokens & _VERIFIED_VULN_SOURCES) or bool(cve_id) or explicitly_verified is True)
             and conf >= _CONFIRMED_CONFIDENCE_THRESHOLD
         )
 
@@ -79,7 +80,7 @@ def _compute_threat_floor(findings: list[dict]) -> float:
             continue
 
         if category == "VULNERABILITY":
-            has_advisory_proof = bool(cve_id) or source in _VERIFIED_VULN_SOURCES or explicitly_verified is True
+            has_advisory_proof = bool(cve_id) or bool(src_tokens & _VERIFIED_VULN_SOURCES) or explicitly_verified is True
             if not (has_advisory_proof and conf >= _CONFIRMED_CONFIDENCE_THRESHOLD):
                 continue
         elif category in ("BEHAVIORAL", "TYPOSQUATTING"):

@@ -138,4 +138,11 @@ This system provides **evidence-based risk estimation**, not prediction guarante
 
 - **Backend**: Python, FastAPI, SQLAlchemy, SQLite, NetworkX
 - **Frontend**: React, TypeScript, Vite, Tailwind CSS, Recharts, Cytoscape.js
-- **Intelligence**: Local CVE fixtures (always available) + OSV (optional enrichment)
+- **Intelligence**: Normalized persistent cache + OSV.dev, GitHub Security Advisories (GHSA), NVD API 2.0, and CISA KEV
+- **AI Security Analyst**: NVIDIA NIM (`nvidia/nemotron-3.5-lightning-30b-a3b`) with deterministic fallback
+
+## NVIDIA NIM & Vulnerability Intelligence Configuration
+
+- Configuration loads from `backend/.env` with the `SCS_` prefix (process environment variables override `.env`). See [backend/.env.example](file:///c:/Users/kk149/.gemini/antigravity-ide/scratch/supply-chain-sentinel/backend/.env.example).
+- **NVIDIA Trial Privacy & Security Terms**: Trial requests to `integrate.api.nvidia.com` may record prompts and completions under NVIDIA trial terms. Supply-Chain Sentinel strips source code, credentials, and raw SBOM uploads before sending compact normalized evidence summaries, and keeps all CVEs, fixed versions, risk scores, and policy verdicts strictly backend-authoritative.
+- **Data Freshness Disclosure**: Upstream advisories are synchronized on configurable background intervals (`SCS_OSV_SYNC_INTERVAL_SECONDS=600`, `SCS_GHSA_SYNC_INTERVAL_SECONDS=900`, `SCS_NVD_SYNC_INTERVAL_SECONDS=1800`, `SCS_KEV_SYNC_INTERVAL_SECONDS=3600`) alongside scan-time batch enrichment for submitted packages. `GET /api/v1/intelligence/freshness` separates upstream publication/update timestamps from local application fetch timestamps and raises stale-data warnings when sources exceed `SCS_INTELLIGENCE_MAX_STALE_SECONDS`.

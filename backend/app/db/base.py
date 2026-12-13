@@ -82,8 +82,23 @@ def _ensure_column(target_engine: Engine, table: str, column: str, ddl_type: str
     existing_cols = {col["name"] for col in inspector.get_columns(table)}
     if column not in existing_cols:
         with target_engine.begin() as conn:
-            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"))
+            conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {ddl_type}'))
         logger.info(f"Migrated schema: added column {table}.{column}")
+
+
+def _ensure_index(target_engine: Engine, table: str, column: str, index_name: str) -> None:
+    """Safely create an index on an existing table column if missing (SQLite & PostgreSQL safe)."""
+    inspector = inspect(target_engine)
+    if table not in inspector.get_table_names():
+        return
+    existing_cols = {col["name"] for col in inspector.get_columns(table)}
+    if column not in existing_cols:
+        return
+    existing_indexes = {idx["name"] for idx in inspector.get_indexes(table)}
+    if index_name not in existing_indexes:
+        with target_engine.begin() as conn:
+            conn.execute(text(f'CREATE INDEX IF NOT EXISTS "{index_name}" ON "{table}" ("{column}")'))
+        logger.info(f"Migrated schema: ensured index {index_name} on {table}.{column}")
 
 
 def init_db(target_engine: Engine = None):
@@ -97,20 +112,46 @@ def init_db(target_engine: Engine = None):
     is_pg = active_engine.dialect.name == "postgresql"
     json_type = "JSONB" if is_pg else "JSON"
     bool_type = "BOOLEAN" if is_pg else "BOOLEAN"
+    dt_type = "TIMESTAMP WITHOUT TIME ZONE" if is_pg else "DATETIME"
 
     _ensure_column(active_engine, "projects", "owner_id", "VARCHAR REFERENCES users(id) ON DELETE SET NULL")
+    _ensure_column(active_engine, "projects", "archived_at", dt_type)
     _ensure_column(active_engine, "scans", "created_by", "VARCHAR REFERENCES users(id) ON DELETE SET NULL")
     _ensure_column(active_engine, "scans", "spec_version", "VARCHAR")
     _ensure_column(active_engine, "scans", "serial_number", "VARCHAR")
     _ensure_column(active_engine, "scans", "provenance", json_type)
+    _ensure_column(active_engine, "scans", "intelligence_provenance", json_type)
     _ensure_column(active_engine, "scans", "raw_content_deleted", f"{bool_type} DEFAULT FALSE")
     _ensure_column(active_engine, "scan_jobs", "lease_generation", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(active_engine, "intelligence_targeted_checks", "source_updated_at", dt_type)
+    _ensure_column(active_engine, "intelligence_targeted_checks", "detail", "VARCHAR")
 
     reconciliation_log = _reconcile_foreign_key_consistency(active_engine)
     if not is_pg:
         _migrate_sqlite_missing_foreign_keys(active_engine)
     else:
         _ensure_postgres_unique_indexes(active_engine)
+        _ensure_postgres_column_default(active_engine, "intelligence_source_states", "lease_generation", "0")
+        _ensure_postgres_column_default(active_engine, "scan_jobs", "lease_generation", "0")
+
+    _ensure_index(active_engine, "projects", "archived_at", "ix_projects_archived_at")
+    _ensure_index(active_engine, "intelligence_targeted_checks", "source", "ix_intelligence_targeted_checks_source")
+    _ensure_index(active_engine, "intelligence_targeted_checks", "identifier", "ix_intelligence_targeted_checks_identifier")
+    _ensure_index(active_engine, "intelligence_targeted_checks", "check_status", "ix_intelligence_targeted_checks_check_status")
+    _ensure_index(active_engine, "intelligence_targeted_checks", "last_checked_at", "ix_intelligence_targeted_checks_last_checked_at")
+
+    # Ensure all configured intelligence sources (including cve_cna) are registered idempotently
+    # for both fresh and upgraded installations without overwriting existing cursors or sync history.
+    from app.db.repositories import ensure_intelligence_source_states
+
+    reg_db = Session(bind=active_engine)
+    try:
+        ensure_intelligence_source_states(reg_db)
+    except Exception as exc:
+        logger.warning("Non-fatal error ensuring intelligence source registrations during init_db: %s", exc)
+    finally:
+        reg_db.close()
+
     return reconciliation_log
 
 
@@ -344,6 +385,20 @@ def _migrate_sqlite_missing_foreign_keys(target_engine: Engine) -> list[str]:
     return rebuilt_tables
 
 
+def _ensure_postgres_column_default(target_engine: Engine, table: str, column: str, default_expr: str) -> None:
+    """Add missing server-side DEFAULT on existing PostgreSQL columns without weakening NOT NULL or altering rows."""
+    inspector = inspect(target_engine)
+    if table not in inspector.get_table_names():
+        return
+    cols = {c["name"]: c for c in inspector.get_columns(table)}
+    col_info = cols.get(column)
+    if not col_info or col_info.get("default") is not None:
+        return
+    with target_engine.begin() as conn:
+        conn.execute(text(f'ALTER TABLE "{table}" ALTER COLUMN "{column}" SET DEFAULT {default_expr}'))
+    logger.info(f"Migrated schema: set PostgreSQL DEFAULT {default_expr} on {table}.{column}")
+
+
 def _ensure_postgres_unique_indexes(target_engine: Engine) -> None:
     """Ensure idempotent unique indexes exist on PostgreSQL upgrades."""
     with target_engine.begin() as conn:
@@ -355,3 +410,15 @@ def _ensure_postgres_unique_indexes(target_engine: Engine) -> None:
             )
         )
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_risk_history_scan ON risk_history (scan_id)"))
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_vuln_adv_src_id_pkg "
+                "ON vulnerability_advisories (source, source_advisory_id, ecosystem, package_name)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_targeted_check_source_id "
+                "ON intelligence_targeted_checks (source, identifier)"
+            )
+        )

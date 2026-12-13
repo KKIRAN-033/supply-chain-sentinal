@@ -17,11 +17,7 @@ from app.db import repositories as repo
 from app.engine.parser import detect_format, parse, extract_provenance
 from app.engine.normalizer import normalize
 from app.engine.dependency_graph import DependencyGraph
-from app.engine.intelligence.local import LocalProvider
-from app.engine.intelligence.osv import OSVProvider
-from app.engine.intelligence.nvd import NVDProvider
-from app.engine.intelligence.ghsa import GHSAProvider
-from app.engine.rules.vulnerability import analyze_vulnerabilities
+from app.engine.intelligence.sync_service import enrich_scan_with_intelligence
 from app.engine.rules.behavioral import analyze_behavioral
 from app.engine.rules.typosquatting import analyze_typosquatting
 from app.engine.rules.reputation import analyze_reputation
@@ -85,6 +81,9 @@ def run_scan(
             return
 
         provenance = extract_provenance(raw_content, fmt)
+        existing_prov = scan.provenance if isinstance(scan.provenance, dict) else {}
+        if existing_prov.get("manifest_path"):
+            provenance["manifest_path"] = existing_prov["manifest_path"]
         _ensure_not_aborted(should_abort, scan_id, "NORMALIZING")
         repo.update_scan(
             db, scan_id,
@@ -113,38 +112,14 @@ def run_scan(
         # Always replace dependency edges (including empty graph) so retries leave no partial edges
         repo.save_dependencies(db, scan_id, edges or [], lease=lease)
 
-        # ── STAGE 4: Intelligence Enrichment (Live Threat Intelligence) ──
+        # ── STAGE 4 & 5: Intelligence Enrichment & Security Analysis ──
         _ensure_not_aborted(should_abort, scan_id, "ENRICHING")
         _update_status(db, scan_id, ScanStatus.ENRICHING, lease=lease)
-        # Include local deterministic intelligence without network bottlenecks
-        providers = [LocalProvider()]
-        try:
-            osv = OSVProvider()
-            if osv.is_available():
-                providers.append(osv)
-        except Exception as e:
-            logger.warning(f"OSV provider unavailable: {e}")
-        try:
-            nvd = NVDProvider()
-            if nvd.is_available():
-                providers.append(nvd)
-        except Exception as e:
-            logger.warning(f"NVD provider unavailable: {e}")
-        try:
-            ghsa = GHSAProvider()
-            if ghsa.is_available():
-                providers.append(ghsa)
-        except Exception as e:
-            logger.warning(f"GHSA provider unavailable: {e}")
+        vuln_findings, intel_provenance = enrich_scan_with_intelligence(db, components)
 
-        # ── STAGE 5: Security Analysis ──
         _ensure_not_aborted(should_abort, scan_id, "ANALYZING")
         _update_status(db, scan_id, ScanStatus.ANALYZING, lease=lease)
-        all_findings = []
-
-        # Vulnerability engine
-        vuln_findings = analyze_vulnerabilities(components, providers)
-        all_findings.extend(vuln_findings)
+        all_findings = list(vuln_findings)
 
         # Behavioral engine
         behavioral_findings = analyze_behavioral(components)
@@ -172,7 +147,11 @@ def run_scan(
         blast_radius = analyze_blast_radius(contextual_findings, dep_graph)
 
         # ── STAGE 9: Remediation ──
-        contextual_findings = generate_remediation(contextual_findings)
+        contextual_findings = generate_remediation(
+            contextual_findings,
+            manifest_path=provenance.get("manifest_path"),
+            input_format=fmt.value,
+        )
 
         # ── STAGE 10: Risk Scoring ──
         _ensure_not_aborted(should_abort, scan_id, "SCORING")
@@ -209,6 +188,7 @@ def run_scan(
             suspicious_count=risk_result["suspicious_count"],
             outdated_count=risk_result["outdated_count"],
             metrics_breakdown=risk_result["metrics_breakdown"],
+            intelligence_provenance=intel_provenance,
             completed_at=utc_now(),
         )
 

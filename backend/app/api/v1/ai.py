@@ -11,6 +11,7 @@ from app.db import repositories as repo
 from app.db.base import get_db
 from app.engine.ai.analyst import AISecurityAnalyst
 from app.engine.ai.context import build_security_context
+from app.engine.ai.providers import get_ai_runtime_status
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,8 @@ class AIAnalyzeRequest(BaseModel):
     component_purl: Optional[str] = None
     question: Optional[str] = Field(default=None, max_length=2000)
     mode: Optional[str] = Field(default="auto", max_length=32)
+    deep_reasoning: bool = False
+    use_cache: bool = True
 
 
 @router.post("/analyze")
@@ -57,7 +60,13 @@ def analyze_security_context(
         raise HTTPException(status_code=500, detail={"code": "CONTEXT_BUILD_ERROR", "message": str(e)})
 
     analyst = AISecurityAnalyst()
-    result = analyst.analyze(context, question=req.question, mode=req.mode or "auto")
+    result = analyst.analyze(
+        context,
+        question=req.question,
+        mode=req.mode or "auto",
+        deep_reasoning=req.deep_reasoning,
+        use_cache=req.use_cache,
+    )
 
     try:
         repo.save_audit_event(
@@ -70,6 +79,11 @@ def analyze_security_context(
                 "finding_id": req.finding_id,
                 "question": req.question or f"Mode: {req.mode}",
                 "provider": result.get("provider"),
+                "model": result.get("model"),
+                "fallback_used": result.get("fallback_used"),
+                "fallback_reason": result.get("fallback_reason"),
+                "latency_ms": result.get("latency_ms"),
+                "usage": result.get("usage"),
                 "recommended_action": result.get("recommended_solution", {}).get("action"),
                 "target_version": result.get("recommended_solution", {}).get("target_version"),
             },
@@ -80,6 +94,14 @@ def analyze_security_context(
         logger.warning(f"Failed to record AI audit event: {e}")
 
     return result
+
+
+@router.get("/status")
+def get_ai_status(
+    principal: dict = Depends(get_current_principal),
+):
+    """Return active AI provider, model, fallback state, traffic telemetry, and privacy notice (never secrets)."""
+    return get_ai_runtime_status()
 
 
 @router.get("/suggested-questions")

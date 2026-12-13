@@ -34,17 +34,21 @@ async def lifespan(app: FastAPI):
     """Application lifecycle: validate production config, init DB, recover scan jobs."""
     logger.info(f"Starting {settings.APP_NAME} v{settings.APP_VERSION} [Env: {settings.ENVIRONMENT}]")
     settings.validate_production_security()
-    init_db()
+    if settings.SKIP_STARTUP_INIT_DB:
+        logger.info("Skipping startup init_db (pre-start initialization enabled via SCS_SKIP_STARTUP_INIT_DB)")
+    else:
+        init_db()
 
-    db = SessionLocal()
-    try:
-        repo.ensure_default_organization(db)
-        bootstrap_admin_from_env(db)
-        recovered = repo.recover_stale_scan_jobs(db, lease_seconds=settings.SCAN_JOB_LEASE_SECONDS)
-        if recovered["requeued"] or recovered["failed"]:
-            logger.warning(f"Recovered interrupted scan jobs on startup: {recovered}")
-    finally:
-        db.close()
+        db = SessionLocal()
+        try:
+            repo.ensure_default_organization(db)
+            bootstrap_admin_from_env(db)
+            repo.ensure_intelligence_source_states(db)
+            recovered = repo.recover_stale_scan_jobs(db, lease_seconds=settings.SCAN_JOB_LEASE_SECONDS)
+            if recovered["requeued"] or recovered["failed"]:
+                logger.warning(f"Recovered interrupted scan jobs on startup: {recovered}")
+        finally:
+            db.close()
 
     is_test_env = (settings.ENVIRONMENT or "").lower() in ("test", "testing")
     if settings.ENABLE_BACKGROUND_WORKER and not is_test_env:

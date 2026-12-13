@@ -4,11 +4,13 @@
 
 # Environment & Secrets (Never commit production credentials or API keys)
 .env
+backend/.env
 .env.production
 .env.local
 .env.*.local
 *.env
 !/.env.example
+!backend/.env.example
 
 # Python
 __pycache__/

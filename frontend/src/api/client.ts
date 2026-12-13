@@ -108,13 +108,29 @@ export const api = {
 
   // Attack Paths
   getAttackPaths: (scanId: string) =>
-    request<{ paths: any[]; total_paths: number }>(`/scans/${scanId}/attack-paths`),
+    request<{
+      paths: any[];
+      total_paths: number;
+      edge_count?: number;
+      relationship_evidence?: string;
+      message?: string;
+    }>(`/scans/${scanId}/attack-paths`),
 
   // Continuous Monitoring
   getMonitoringStatus: (projectId: string) =>
     request<any>(`/monitoring/${projectId}/status`),
 
+  // Vulnerability Intelligence
+  getIntelligenceStatus: () => request<any>('/intelligence/status'),
+  getIntelligenceFreshness: () => request<any>('/intelligence/freshness'),
+  triggerIntelligenceSync: (sources?: string[]) =>
+    request<any>('/intelligence/sync', {
+      method: 'POST',
+      body: JSON.stringify(sources && sources.length > 0 ? { sources } : {}),
+    }),
+
   // Unified AI Security Analyst
+  getAIStatus: () => request<any>('/ai/status'),
   analyzeAI: (data: {
     project_id: string;
     scan_id?: string;
@@ -122,6 +138,7 @@ export const api = {
     component_purl?: string;
     question?: string;
     mode?: string;
+    deep_reasoning?: boolean;
   }) => request<any>('/ai/analyze', { method: 'POST', body: JSON.stringify(data) }),
 
   getSuggestedQuestions: (projectId: string, findingId?: string) =>

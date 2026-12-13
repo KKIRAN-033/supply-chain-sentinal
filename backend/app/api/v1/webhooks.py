@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.projects import _fetch_manifest_content_for_repo_url, _fetch_manifests_for_repo_url
 from app.core.config import settings
+from app.core.security import assert_project_active
 from app.db import repositories as repo
 from app.db.base import get_db
 from app.engine.monitoring.service import MonitoringService
@@ -83,6 +84,7 @@ async def github_webhook(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "NO_PROJECT", "message": "No matching project found for webhook repository"},
         )
+    assert_project_active(project)
 
     commit_sha = str(payload.get("after", ""))
     manifest_content = ""

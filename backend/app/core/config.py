@@ -6,6 +6,8 @@ from typing import Optional
 from pydantic import model_validator
 from pydantic_settings import BaseSettings
 
+_BACKEND_ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
+
 _PLACEHOLDER_SECRETS = {
     "",
     "change-me",
@@ -96,33 +98,78 @@ class Settings(BaseSettings):
     ALLOW_SQLITE_IN_PRODUCTION: bool = False
     JSON_FALLBACK_DIR: str = str((Path(__file__).resolve().parent.parent.parent / "data" / "json_fallback").as_posix())
     ENABLE_BACKGROUND_WORKER: bool = True
+    SKIP_STARTUP_INIT_DB: bool = False
     SCAN_JOB_LEASE_SECONDS: int = 300
     SCAN_JOB_HEARTBEAT_SECONDS: int = 60
     SCAN_JOB_MAX_ATTEMPTS: int = 3
 
-    # Threat Intelligence Providers
+    # Threat Intelligence Providers & Synchronization
     OSV_API_URL: str = "https://api.osv.dev/v1"
-    OSV_TIMEOUT_SECONDS: float = 2.0
+    OSV_TIMEOUT_SECONDS: float = 3.5
+    NVD_API_URL: str = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+    GITHUB_GRAPHQL_URL: str = "https://api.github.com/graphql"
+    GITHUB_REST_API_URL: str = "https://api.github.com/advisories"
+    CVE_CNA_API_URL: str = "https://cveawg.mitre.org/api/cve"
+    CISA_KEV_URL: str = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
     ENABLE_OSV: bool = True
-    ENABLE_NVD: bool = False
-    ENABLE_GHSA: bool = False
+    ENABLE_NVD: bool = True
+    ENABLE_GHSA: bool = True
+    ENABLE_CISA_KEV: bool = True
+    ENABLE_CVE_CNA: bool = True
+    NVD_API_KEY: Optional[str] = None
+    GITHUB_TOKEN: Optional[str] = None
+    OSV_SYNC_INTERVAL_SECONDS: int = 600
+    GHSA_SYNC_INTERVAL_SECONDS: int = 900
+    NVD_SYNC_INTERVAL_SECONDS: int = 1800
+    KEV_SYNC_INTERVAL_SECONDS: int = 3600
+    CVE_CNA_SYNC_INTERVAL_SECONDS: int = 1800
+    CVE_CNA_TIMEOUT_SECONDS: float = 3.5
+    INTELLIGENCE_MAX_STALE_SECONDS: int = 3600
+    SCAN_INTELLIGENCE_TIMEOUT_SECONDS: float = 5.0
+    TARGETED_REFRESH_TTL_SECONDS: int = 900
+    TARGETED_REFRESH_ERROR_COOLDOWN_SECONDS: int = 60
+    TARGETED_REFRESH_MAX_ITEMS: int = 15
+    INTELLIGENCE_SYNC_LEASE_SECONDS: int = 300
+    ENABLE_INTELLIGENCE_SCHEDULER: bool = True
+    INTELLIGENCE_MAX_RESPONSE_BYTES: int = 25 * 1024 * 1024
 
-    # AI Security Analyst (DeepSeek / LLM)
-    DEEPSEEK_API_URL: str = "https://api.deepseek.com/chat/completions"
-    DEEPSEEK_MODEL: str = "deepseek-v4.1-flash"
-    DEEPSEEK_API_KEY: Optional[str] = None
+    # AI Security Analyst (NVIDIA NIM)
+    NVIDIA_NIM_API_KEY: Optional[str] = None
+    NVIDIA_NIM_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
+    NVIDIA_NIM_MODEL: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    NVIDIA_NIM_TIMEOUT_SECONDS: float = 90.0
+    AI_MAX_TOKENS: int = 2048
+    AI_MAX_REQUESTS_PER_MINUTE: int = 60
     ENABLE_LLM: bool = False
 
-    model_config = {"env_prefix": "SCS_", "case_sensitive": True}
+    model_config = {
+        "env_prefix": "SCS_",
+        "env_file": str(_BACKEND_ENV_FILE),
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+        "case_sensitive": True,
+    }
 
     @model_validator(mode="after")
     def _sync_derived_flags(self) -> "Settings":
-        # Support fallback unprefixed DEEPSEEK_API_KEY if SCS_DEEPSEEK_API_KEY wasn't set
-        if not self.DEEPSEEK_API_KEY:
-            env_key = os.environ.get("DEEPSEEK_API_KEY")
-            if env_key:
-                self.DEEPSEEK_API_KEY = env_key
-        if self.DEEPSEEK_API_KEY and not self.ENABLE_LLM:
+        for secret_field in ("NVIDIA_NIM_API_KEY", "NVD_API_KEY", "GITHUB_TOKEN"):
+            val = getattr(self, secret_field, None)
+            if val is not None:
+                cleaned = val.strip()
+                setattr(self, secret_field, cleaned or None)
+        self.NVIDIA_NIM_BASE_URL = (
+            (self.NVIDIA_NIM_BASE_URL or "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
+        )
+        self.NVIDIA_NIM_MODEL = (
+            (self.NVIDIA_NIM_MODEL or "nvidia/nemotron-3.5-lightning-30b-a3b").strip()
+        )
+        if self.NVIDIA_NIM_TIMEOUT_SECONDS <= 0:
+            self.NVIDIA_NIM_TIMEOUT_SECONDS = 90.0
+        if self.SCAN_INTELLIGENCE_TIMEOUT_SECONDS <= 0:
+            self.SCAN_INTELLIGENCE_TIMEOUT_SECONDS = 5.0
+        if self.AI_MAX_TOKENS < 1 or self.AI_MAX_TOKENS > 32768:
+            self.AI_MAX_TOKENS = 2048
+        if self.NVIDIA_NIM_API_KEY and "ENABLE_LLM" not in self.model_fields_set:
             self.ENABLE_LLM = True
         return self
 

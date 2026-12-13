@@ -35,13 +35,17 @@ def analyze_blast_radius(
                 evidence = finding.get("evidence", {})
                 evidence["blast_radius"] = radius
 
+    has_edges = dep_graph.number_of_edges() > 0
     total_affected = len(set().union(
         *(set(br.get("affected_purls", [])) for br in blast_radius.values())
-    )) if blast_radius else 0
+    )) if (blast_radius and has_edges) else 0
 
     summary = {
         "vulnerable_components": len(vulnerable_purls),
         "total_affected_components": total_affected,
+        "has_dependency_edges": has_edges,
+        "relationship_evidence": "AVAILABLE" if has_edges else "UNAVAILABLE",
+        "edge_count": dep_graph.number_of_edges(),
         "per_component": blast_radius,
     }
 

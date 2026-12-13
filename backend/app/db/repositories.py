@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, or_, text
+from sqlalchemy import and_, func, or_, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -24,6 +26,9 @@ from app.db.models import (
     Component,
     Dependency,
     Finding,
+    IntelligenceSourceState,
+    IntelligenceSyncHistory,
+    IntelligenceTargetedCheck,
     LoginAttempt,
     Organization,
     Policy,
@@ -33,6 +38,7 @@ from app.db.models import (
     ScanJob,
     User,
     UserSession,
+    VulnerabilityAdvisory,
 )
 
 logger = logging.getLogger(__name__)
@@ -447,18 +453,147 @@ def get_project(db: Session, project_id: str) -> Optional[Project]:
     return None
 
 
-def list_projects(db: Session, org_id: str = None) -> list[Project]:
+def list_projects(
+    db: Session,
+    org_id: str = None,
+    archived: Optional[bool] = False,
+) -> list[Project]:
+    """List projects scoped to organization. Defaults to active (non-archived) projects only."""
     try:
         q = db.query(Project)
         if org_id:
             q = q.filter(Project.organization_id == org_id)
+        if archived is False:
+            q = q.filter(Project.archived_at.is_(None))
+        elif archived is True:
+            q = q.filter(Project.archived_at.isnot(None)).order_by(Project.archived_at.desc(), Project.created_at.desc())
+            return q.all()
         return q.order_by(Project.created_at.desc()).all()
     except Exception as e:
         logger.warning(f"DB error listing projects: {e}")
     items = _json_fallback_list("projects")
     if org_id:
         items = [i for i in items if i.get("organization_id") == org_id]
+    if archived is False:
+        items = [i for i in items if not i.get("archived_at")]
+    elif archived is True:
+        items = [i for i in items if i.get("archived_at")]
     return [Project(**{k: v for k, v in item.items() if hasattr(Project, k)}) for item in items]
+
+
+_UPDATABLE_PROJECT_FIELDS = frozenset({"name", "repo_url", "environment", "criticality"})
+
+
+def update_project(
+    db: Session,
+    project: Project,
+    *,
+    updates: dict,
+    actor_user_id: Optional[str] = None,
+) -> Optional[Project]:
+    """Atomically update allowed fields on an active project and record an audit event."""
+    invalid_keys = set(updates.keys()) - _UPDATABLE_PROJECT_FIELDS
+    if invalid_keys:
+        raise ValueError(f"Unsupported project update fields: {sorted(invalid_keys)}")
+    if not updates:
+        return project
+
+    column_values = {getattr(Project, k): v for k, v in updates.items()}
+    updated = (
+        db.query(Project)
+        .filter(Project.id == project.id, Project.archived_at.is_(None))
+        .update(column_values, synchronize_session=False)
+    )
+    if updated != 1:
+        db.rollback()
+        return None
+    db.commit()
+    db.expire(project)
+    refreshed = db.query(Project).filter(Project.id == project.id).first()
+    _audit(
+        db,
+        refreshed.organization_id,
+        actor_user_id,
+        "project_updated",
+        "project",
+        refreshed.id,
+        details={
+            "project_id": refreshed.id,
+            "updated_fields": sorted(updates.keys()),
+            "updated_by": actor_user_id,
+            "updated_at": utc_now().isoformat(),
+        },
+    )
+    return refreshed
+
+
+def archive_project(
+    db: Session,
+    project: Project,
+    *,
+    actor_user_id: Optional[str] = None,
+) -> Optional[Project]:
+    """Soft-archive a project atomically while preserving all related scan and policy data."""
+    now_naive = _naive_utc_now()
+    updated = (
+        db.query(Project)
+        .filter(Project.id == project.id, Project.archived_at.is_(None))
+        .update({Project.archived_at: now_naive}, synchronize_session=False)
+    )
+    if updated != 1:
+        db.rollback()
+        return None
+    db.commit()
+    db.expire(project)
+    refreshed = db.query(Project).filter(Project.id == project.id).first()
+    _audit(
+        db,
+        refreshed.organization_id,
+        actor_user_id,
+        "project_archived",
+        "project",
+        refreshed.id,
+        details={
+            "project_id": refreshed.id,
+            "archived_by": actor_user_id,
+            "archived_at": utc_now().isoformat(),
+        },
+    )
+    return refreshed
+
+
+def restore_project(
+    db: Session,
+    project: Project,
+    *,
+    actor_user_id: Optional[str] = None,
+) -> Optional[Project]:
+    """Restore an archived project atomically by clearing archived_at."""
+    updated = (
+        db.query(Project)
+        .filter(Project.id == project.id, Project.archived_at.isnot(None))
+        .update({Project.archived_at: None}, synchronize_session=False)
+    )
+    if updated != 1:
+        db.rollback()
+        return None
+    db.commit()
+    db.expire(project)
+    refreshed = db.query(Project).filter(Project.id == project.id).first()
+    _audit(
+        db,
+        refreshed.organization_id,
+        actor_user_id,
+        "project_restored",
+        "project",
+        refreshed.id,
+        details={
+            "project_id": refreshed.id,
+            "restored_by": actor_user_id,
+            "restored_at": utc_now().isoformat(),
+        },
+    )
+    return refreshed
 
 
 # ---------- Scan ----------
@@ -471,6 +606,7 @@ def create_scan(
     source: str = "upload",
     sbom_hash: str = None,
     created_by: Optional[str] = None,
+    provenance: Optional[dict] = None,
 ) -> Scan:
     scan = Scan(
         id=generate_id("scn"),
@@ -480,6 +616,7 @@ def create_scan(
         input_ecosystem=ecosystem,
         source=source,
         sbom_hash=sbom_hash,
+        provenance=provenance,
     )
     try:
         db.add(scan)
@@ -1427,3 +1564,908 @@ def get_audit_logs(
                 break
         return filtered
     return q.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(limit).all()
+
+
+# ---------- Vulnerability Intelligence & Sync State ----------
+
+
+_DEFAULT_INTELLIGENCE_SOURCES = (
+    ("osv", "ENABLE_OSV", "OSV_SYNC_INTERVAL_SECONDS"),
+    ("ghsa", "ENABLE_GHSA", "GHSA_SYNC_INTERVAL_SECONDS"),
+    ("nvd", "ENABLE_NVD", "NVD_SYNC_INTERVAL_SECONDS"),
+    ("cisa_kev", "ENABLE_CISA_KEV", "KEV_SYNC_INTERVAL_SECONDS"),
+    ("cve_cna", "ENABLE_CVE_CNA", "CVE_CNA_SYNC_INTERVAL_SECONDS"),
+)
+
+
+def _norm_naive_dt(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _dialect_insert(db: Session, model):
+    """Return dialect-specific INSERT builder supporting ON CONFLICT for PostgreSQL and SQLite."""
+    dialect = (getattr(getattr(db, "bind", None), "dialect", None) or getattr(db.get_bind(), "dialect", None))
+    d_name = (getattr(dialect, "name", "") or "").lower()
+    if d_name == "postgresql":
+        return pg_insert(model)
+    if d_name == "sqlite":
+        return sqlite_insert(model)
+    return None
+
+
+def ensure_intelligence_source_states(db: Session) -> list[IntelligenceSourceState]:
+    """Ensure source-state rows exist for OSV, GHSA, NVD, CISA KEV, and CVE CNA without overwriting sync history."""
+    now = _naive_utc_now()
+    ins_builder = _dialect_insert(db, IntelligenceSourceState)
+    dirty = False
+    for src, flag_attr, interval_attr in _DEFAULT_INTELLIGENCE_SOURCES:
+        enabled = bool(getattr(settings, flag_attr, True))
+        interval = max(60, int(getattr(settings, interval_attr, 900) or 900))
+        existing = db.query(IntelligenceSourceState).filter(IntelligenceSourceState.source == src).first()
+        if not existing:
+            if ins_builder is not None:
+                stmt = ins_builder.values(
+                    source=src,
+                    enabled=enabled,
+                    status="STALE",
+                    sync_interval_seconds=interval,
+                    consecutive_failures=0,
+                    records_fetched=0,
+                    records_updated=0,
+                    lease_generation=0,
+                    updated_at=now,
+                ).on_conflict_do_nothing(index_elements=["source"])
+                db.execute(stmt)
+                dirty = True
+            else:
+                try:
+                    with db.begin_nested():
+                        db.add(
+                            IntelligenceSourceState(
+                                source=src,
+                                enabled=enabled,
+                                status="STALE",
+                                sync_interval_seconds=interval,
+                                updated_at=now,
+                            )
+                        )
+                        db.flush()
+                    dirty = True
+                except IntegrityError:
+                    pass
+        else:
+            changed = False
+            if existing.enabled != enabled:
+                existing.enabled = enabled
+                changed = True
+            if existing.sync_interval_seconds != interval:
+                existing.sync_interval_seconds = interval
+                changed = True
+            if changed:
+                existing.updated_at = now
+                dirty = True
+
+    if dirty:
+        db.commit()
+
+    return (
+        db.query(IntelligenceSourceState)
+        .order_by(IntelligenceSourceState.source.asc())
+        .all()
+    )
+
+
+def list_intelligence_source_states(db: Session) -> list[IntelligenceSourceState]:
+    return ensure_intelligence_source_states(db)
+
+
+def list_due_intelligence_sources(db: Session) -> list[IntelligenceSourceState]:
+    now = _naive_utc_now()
+    states = ensure_intelligence_source_states(db)
+    due: list[IntelligenceSourceState] = []
+    for st in states:
+        if not st.enabled:
+            continue
+        if st.status == "SYNCING" and st.lease_expires_at and _norm_naive_dt(st.lease_expires_at) >= now:
+            continue
+        if st.next_scheduled_sync_at is None or _norm_naive_dt(st.next_scheduled_sync_at) <= now:
+            due.append(st)
+    return due
+
+
+def claim_intelligence_sync_lease(
+    db: Session,
+    source: str,
+    worker_id: str,
+    lease_seconds: Optional[int] = None,
+) -> Optional[tuple[str, int]]:
+    """Atomically claim a DB-backed sync lease for a single source (prevents duplicate worker syncs)."""
+    ensure_intelligence_source_states(db)
+    lease_ttl = max(30, int(lease_seconds or getattr(settings, "INTELLIGENCE_SYNC_LEASE_SECONDS", 300) or 300))
+    now = _naive_utc_now()
+    expires_at = now + timedelta(seconds=lease_ttl)
+
+    updated = (
+        db.query(IntelligenceSourceState)
+        .filter(
+            IntelligenceSourceState.source == source,
+            or_(
+                IntelligenceSourceState.status != "SYNCING",
+                IntelligenceSourceState.lease_expires_at.is_(None),
+                IntelligenceSourceState.lease_expires_at < now,
+            ),
+        )
+        .update(
+            {
+                IntelligenceSourceState.status: "SYNCING",
+                IntelligenceSourceState.lease_owner: worker_id,
+                IntelligenceSourceState.lease_generation: IntelligenceSourceState.lease_generation + 1,
+                IntelligenceSourceState.lease_expires_at: expires_at,
+                IntelligenceSourceState.last_attempt_at: now,
+                IntelligenceSourceState.worker_heartbeat_at: now,
+                IntelligenceSourceState.updated_at: now,
+            },
+            synchronize_session=False,
+        )
+    )
+    if updated != 1:
+        db.rollback()
+        return None
+    db.commit()
+    row = db.query(IntelligenceSourceState).filter(IntelligenceSourceState.source == source).first()
+    if not row or row.lease_owner != worker_id:
+        return None
+    return (source, int(row.lease_generation))
+
+
+def complete_intelligence_sync_lease(
+    db: Session,
+    source: str,
+    worker_id: str,
+    lease_generation: int,
+    *,
+    records_fetched: int = 0,
+    records_updated: int = 0,
+    duration_ms: float = 0.0,
+    last_source_update_at: Optional[datetime] = None,
+    source_cursor: Optional[str] = None,
+    catalog_version: Optional[str] = None,
+) -> bool:
+    """Complete a fenced intelligence sync lease cleanly without fabricating upstream timestamps."""
+    now = _naive_utc_now()
+    row = db.query(IntelligenceSourceState).filter(IntelligenceSourceState.source == source).first()
+    if not row:
+        return False
+    interval = max(60, int(row.sync_interval_seconds or 900))
+    next_due = now + timedelta(seconds=interval)
+
+    values = {
+        IntelligenceSourceState.status: "FRESH",
+        IntelligenceSourceState.last_success_at: now,
+        IntelligenceSourceState.next_scheduled_sync_at: next_due,
+        IntelligenceSourceState.last_duration_ms: round(float(duration_ms), 2),
+        IntelligenceSourceState.records_fetched: int(records_fetched),
+        IntelligenceSourceState.records_updated: int(records_updated),
+        IntelligenceSourceState.consecutive_failures: 0,
+        IntelligenceSourceState.last_error: None,
+        IntelligenceSourceState.lease_owner: None,
+        IntelligenceSourceState.lease_expires_at: None,
+        IntelligenceSourceState.worker_heartbeat_at: now,
+        IntelligenceSourceState.updated_at: now,
+    }
+    if last_source_update_at is not None:
+        values[IntelligenceSourceState.last_source_update_at] = _norm_naive_dt(last_source_update_at)
+    if source_cursor is not None:
+        values[IntelligenceSourceState.source_cursor] = source_cursor
+    if catalog_version is not None:
+        values[IntelligenceSourceState.catalog_version] = catalog_version
+
+    updated = (
+        db.query(IntelligenceSourceState)
+        .filter(
+            IntelligenceSourceState.source == source,
+            IntelligenceSourceState.lease_owner == worker_id,
+            IntelligenceSourceState.lease_generation == lease_generation,
+            IntelligenceSourceState.status == "SYNCING",
+        )
+        .update(values, synchronize_session=False)
+    )
+    if updated != 1:
+        db.rollback()
+        return False
+    db.commit()
+    return True
+
+
+def fail_intelligence_sync_lease(
+    db: Session,
+    source: str,
+    worker_id: str,
+    lease_generation: int,
+    *,
+    error_message: str,
+    duration_ms: float = 0.0,
+) -> bool:
+    """Release a failed sync lease as DEGRADED (preserving cached advisories) or UNAVAILABLE."""
+    now = _naive_utc_now()
+    row = db.query(IntelligenceSourceState).filter(IntelligenceSourceState.source == source).first()
+    if not row:
+        return False
+    target_status = "DEGRADED" if row.last_success_at is not None else "UNAVAILABLE"
+    interval = max(60, int(row.sync_interval_seconds or 900))
+    # Retry failed syncs reasonably without tight spin loops
+    backoff_secs = min(interval, max(60, 60 * (2 ** min(int(row.consecutive_failures or 0), 4))))
+
+    updated = (
+        db.query(IntelligenceSourceState)
+        .filter(
+            IntelligenceSourceState.source == source,
+            IntelligenceSourceState.lease_owner == worker_id,
+            IntelligenceSourceState.lease_generation == lease_generation,
+            IntelligenceSourceState.status == "SYNCING",
+        )
+        .update(
+            {
+                IntelligenceSourceState.status: target_status,
+                IntelligenceSourceState.consecutive_failures: IntelligenceSourceState.consecutive_failures + 1,
+                IntelligenceSourceState.last_error: str(error_message or "Sync failed")[:500],
+                IntelligenceSourceState.last_duration_ms: round(float(duration_ms), 2),
+                IntelligenceSourceState.next_scheduled_sync_at: now + timedelta(seconds=backoff_secs),
+                IntelligenceSourceState.lease_owner: None,
+                IntelligenceSourceState.lease_expires_at: None,
+                IntelligenceSourceState.worker_heartbeat_at: now,
+                IntelligenceSourceState.updated_at: now,
+            },
+            synchronize_session=False,
+        )
+    )
+    if updated != 1:
+        db.rollback()
+        return False
+    db.commit()
+    return True
+
+
+def start_sync_history(
+    db: Session,
+    source: str,
+    trigger: str = "scheduled",
+    triggered_by: Optional[str] = None,
+) -> IntelligenceSyncHistory:
+    entry = IntelligenceSyncHistory(
+        id=generate_id("syn"),
+        source=source,
+        trigger=trigger,
+        triggered_by=triggered_by,
+        status="RUNNING",
+        started_at=_naive_utc_now(),
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def finish_sync_history(
+    db: Session,
+    history_id: str,
+    *,
+    status: str,
+    duration_ms: float,
+    records_fetched: int = 0,
+    records_upserted: int = 0,
+    source_updated_at: Optional[datetime] = None,
+    error_message: Optional[str] = None,
+    details: Optional[dict] = None,
+) -> None:
+    row = db.query(IntelligenceSyncHistory).filter(IntelligenceSyncHistory.id == history_id).first()
+    if not row:
+        return
+    row.status = status
+    row.completed_at = _naive_utc_now()
+    row.duration_ms = round(float(duration_ms), 2)
+    row.records_fetched = int(records_fetched)
+    row.records_upserted = int(records_upserted)
+    row.source_updated_at = _norm_naive_dt(source_updated_at)
+    row.error_message = str(error_message)[:500] if error_message else None
+    row.details = details
+    db.commit()
+
+
+def list_sync_history(
+    db: Session,
+    source: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[IntelligenceSyncHistory]:
+    q = db.query(IntelligenceSyncHistory)
+    if source:
+        q = q.filter(IntelligenceSyncHistory.source == source)
+    return (
+        q.order_by(IntelligenceSyncHistory.started_at.desc(), IntelligenceSyncHistory.id.desc())
+        .offset(max(0, int(offset)))
+        .limit(min(max(1, int(limit)), 200))
+        .all()
+    )
+
+
+def _advisory_snapshot(
+    *,
+    source: str,
+    source_advisory_id: str,
+    source_updated_at: Optional[datetime],
+    last_fetched_at: Optional[datetime],
+    advisory_status: str,
+    severity: str,
+    cvss_score: Optional[float],
+    affected_versions: list,
+    affected_ranges: list,
+    fixed_versions: list,
+    superseded_at: datetime,
+) -> dict:
+    return {
+        "source": source,
+        "source_advisory_id": source_advisory_id,
+        "source_updated_at": source_updated_at.isoformat() if source_updated_at else None,
+        "last_fetched_at": last_fetched_at.isoformat() if last_fetched_at else None,
+        "advisory_status": advisory_status or "ACTIVE",
+        "severity": severity or "UNKNOWN",
+        "cvss_score": cvss_score,
+        "affected_versions": list(affected_versions or []),
+        "affected_ranges": list(affected_ranges or []),
+        "fixed_versions": list(fixed_versions or []),
+        "superseded_at": superseded_at.isoformat(),
+    }
+
+
+def _apply_advisory_update_to_row(
+    existing: VulnerabilityAdvisory,
+    item: dict,
+    batch_snaps: list[dict],
+    now: datetime,
+) -> bool:
+    """Apply monotonic upstream revision update to an existing VulnerabilityAdvisory row.
+
+    Returns True when the row was updated or revalidated, False if skipped as stale.
+    """
+    existing_upd = _norm_naive_dt(existing.source_updated_at)
+    pub_dt = _norm_naive_dt(item.get("published_at"))
+    src_upd = _norm_naive_dt(item.get("source_updated_at"))
+    fetched_dt = _norm_naive_dt(item.get("last_fetched_at")) or now
+    validated_dt = _norm_naive_dt(item.get("last_validated_at")) or now
+    inc_raw = dict(item.get("raw_metadata") or {}) if isinstance(item.get("raw_metadata"), dict) else {}
+
+    # Enforce monotonic upstream revision precedence: stale or untimestamped payloads never overwrite newer records.
+    if existing_upd is not None and (src_upd is None or src_upd < existing_upd):
+        return False
+
+    adv_status = str(item.get("advisory_status") or "ACTIVE").upper()
+    is_withdrawn = adv_status == "WITHDRAWN"
+    is_rejected = adv_status == "REJECTED"
+
+    new_title = item.get("title") or existing.title
+    new_summary = (
+        item.get("description")
+        if item.get("description") is not None
+        else (item.get("summary") if item.get("summary") is not None else existing.summary)
+    )
+    new_severity = item.get("severity") or existing.severity
+    new_cvss = item.get("cvss_score") if item.get("cvss_score") is not None else existing.cvss_score
+    new_aff_versions = (
+        list(item["affected_versions"])
+        if "affected_versions" in item and item["affected_versions"] is not None
+        else list(existing.affected_versions or [])
+    )
+    new_aff_ranges = (
+        list(item["affected_ranges"])
+        if "affected_ranges" in item and item["affected_ranges"] is not None
+        else list(existing.affected_ranges or [])
+    )
+    new_fixed = (
+        list(item["fixed_versions"])
+        if "fixed_versions" in item and item["fixed_versions"] is not None
+        else list(existing.fixed_versions or [])
+    )
+
+    same_revision_ts = existing_upd is not None and src_upd is not None and src_upd == existing_upd
+    content_changed = (
+        (existing.advisory_status or "ACTIVE").upper() != adv_status
+        or (existing.severity or "UNKNOWN") != new_severity
+        or existing.cvss_score != new_cvss
+        or list(existing.affected_versions or []) != new_aff_versions
+        or list(existing.affected_ranges or []) != new_aff_ranges
+        or list(existing.fixed_versions or []) != new_fixed
+    )
+
+    existing_raw = dict(existing.raw_metadata or {}) if isinstance(existing.raw_metadata, dict) else {}
+    history = list(existing_raw.get("revision_history") or [])
+    rev_count = int(existing_raw.get("revision_count") or 1)
+
+    if batch_snaps:
+        history.extend(batch_snaps)
+        rev_count += len(batch_snaps)
+
+    if content_changed and (not same_revision_ts or existing_upd is None or src_upd > existing_upd):
+        history.append(
+            _advisory_snapshot(
+                source=existing.source,
+                source_advisory_id=existing.source_advisory_id,
+                source_updated_at=existing_upd,
+                last_fetched_at=_norm_naive_dt(existing.last_fetched_at),
+                advisory_status=existing.advisory_status or "ACTIVE",
+                severity=existing.severity or "UNKNOWN",
+                cvss_score=existing.cvss_score,
+                affected_versions=list(existing.affected_versions or []),
+                affected_ranges=list(existing.affected_ranges or []),
+                fixed_versions=list(existing.fixed_versions or []),
+                superseded_at=now,
+            )
+        )
+        rev_count += 1
+
+    # Same-revision re-validation: update timestamps and KEV enrichment only unless revision actually advanced.
+    if same_revision_ts and not content_changed:
+        existing.last_fetched_at = fetched_dt
+        existing.last_validated_at = validated_dt
+        existing.is_kev = bool(item.get("is_kev") or existing.is_kev)
+        if item.get("kev_metadata"):
+            existing.kev_metadata = item.get("kev_metadata")
+        if batch_snaps:
+            merged_raw = {**existing_raw, **inc_raw}
+            merged_raw["revision_history"] = history[-10:]
+            merged_raw["revision_count"] = rev_count
+            existing.raw_metadata = merged_raw
+        return True
+
+    existing.cve_id = item.get("cve_id") if item.get("cve_id") is not None else existing.cve_id
+    existing.ghsa_id = item.get("ghsa_id") if item.get("ghsa_id") is not None else existing.ghsa_id
+    existing.osv_id = item.get("osv_id") if item.get("osv_id") is not None else existing.osv_id
+    existing.aliases = (
+        list(item["aliases"])
+        if "aliases" in item and item["aliases"] is not None
+        else (existing.aliases or [])
+    )
+    existing.title = new_title
+    existing.summary = new_summary
+    existing.severity = new_severity
+    existing.cvss_score = new_cvss
+    existing.affected_versions = new_aff_versions
+    existing.affected_ranges = new_aff_ranges
+    existing.fixed_versions = new_fixed
+    existing.references = (
+        list(item["references"])
+        if "references" in item and item["references"] is not None
+        else (existing.references or [])
+    )
+    existing.is_kev = bool(item.get("is_kev") or existing.is_kev)
+    if item.get("kev_metadata"):
+        existing.kev_metadata = item.get("kev_metadata")
+    existing.is_withdrawn = is_withdrawn
+    existing.is_rejected = is_rejected
+    existing.advisory_status = adv_status
+    if pub_dt:
+        existing.published_at = pub_dt
+    if src_upd:
+        existing.source_updated_at = src_upd
+    existing.last_fetched_at = fetched_dt
+    existing.last_validated_at = validated_dt
+    merged_raw = {**existing_raw, **inc_raw}
+    merged_raw["revision_history"] = history[-10:]
+    merged_raw["revision_count"] = rev_count
+    existing.raw_metadata = merged_raw
+    return True
+
+
+def upsert_normalized_advisories(db: Session, records: list) -> dict[str, int]:
+    """Transactionally upsert normalized vulnerability advisories with monotonic revision precedence & concurrency safety."""
+    if not records:
+        return {"fetched": 0, "upserted": 0, "skipped_stale": 0}
+
+    now = _naive_utc_now()
+    deduped: dict[tuple[str, str, str, str], dict] = {}
+    intra_superseded: dict[tuple[str, str, str, str], list[dict]] = {}
+    skipped_stale = 0
+
+    for rec in records:
+        item = rec.model_dump() if hasattr(rec, "model_dump") else dict(rec)
+        source = str(item.get("source") or "").strip().lower()
+        adv_id = str(item.get("source_advisory_id") or item.get("cve_id") or "").strip()
+        eco = str(item.get("ecosystem") or "GLOBAL").strip()
+        pkg = str(item.get("package_name") or item.get("cve_id") or adv_id).strip().lower()
+        if not source or not adv_id or not pkg:
+            continue
+        key = (source, adv_id, eco, pkg)
+        item["source"] = source
+        item["source_advisory_id"] = adv_id
+        item["ecosystem"] = eco
+        item["package_name"] = pkg
+
+        existing_in_batch = deduped.get(key)
+        if existing_in_batch is not None:
+            cur_dt = _norm_naive_dt(existing_in_batch.get("source_updated_at"))
+            inc_dt = _norm_naive_dt(item.get("source_updated_at"))
+            if cur_dt is not None and (inc_dt is None or inc_dt < cur_dt):
+                skipped_stale += 1
+                continue
+            if cur_dt is None or (inc_dt is not None and inc_dt > cur_dt):
+                snap = _advisory_snapshot(
+                    source=source,
+                    source_advisory_id=adv_id,
+                    source_updated_at=cur_dt,
+                    last_fetched_at=_norm_naive_dt(existing_in_batch.get("last_fetched_at")),
+                    advisory_status=str(existing_in_batch.get("advisory_status") or "ACTIVE").upper(),
+                    severity=str(existing_in_batch.get("severity") or "UNKNOWN"),
+                    cvss_score=existing_in_batch.get("cvss_score"),
+                    affected_versions=list(existing_in_batch.get("affected_versions") or []),
+                    affected_ranges=list(existing_in_batch.get("affected_ranges") or []),
+                    fixed_versions=list(existing_in_batch.get("fixed_versions") or []),
+                    superseded_at=now,
+                )
+                intra_superseded.setdefault(key, []).append(snap)
+        deduped[key] = item
+
+    upserted = 0
+    for key, item in sorted(deduped.items(), key=lambda kv: kv[0]):
+        source, adv_id, eco, pkg = key
+        existing = (
+            db.query(VulnerabilityAdvisory)
+            .filter(
+                VulnerabilityAdvisory.source == source,
+                VulnerabilityAdvisory.source_advisory_id == adv_id,
+                VulnerabilityAdvisory.ecosystem == eco,
+                VulnerabilityAdvisory.package_name == pkg,
+            )
+            .first()
+        )
+        batch_snaps = intra_superseded.get(key, [])
+
+        if existing:
+            if _apply_advisory_update_to_row(existing, item, batch_snaps, now):
+                upserted += 1
+            else:
+                skipped_stale += 1
+            continue
+
+        adv_status = str(item.get("advisory_status") or "ACTIVE").upper()
+        is_withdrawn = adv_status == "WITHDRAWN"
+        is_rejected = adv_status == "REJECTED"
+        pub_dt = _norm_naive_dt(item.get("published_at"))
+        src_upd = _norm_naive_dt(item.get("source_updated_at"))
+        fetched_dt = _norm_naive_dt(item.get("last_fetched_at")) or now
+        validated_dt = _norm_naive_dt(item.get("last_validated_at")) or now
+        inc_raw = dict(item.get("raw_metadata") or {}) if isinstance(item.get("raw_metadata"), dict) else {}
+        row_raw = dict(inc_raw)
+        row_raw["revision_history"] = batch_snaps[-10:]
+        row_raw["revision_count"] = 1 + len(batch_snaps)
+        row = VulnerabilityAdvisory(
+            id=_deterministic_id("adv", source, adv_id, eco, pkg),
+            source=source,
+            source_advisory_id=adv_id,
+            cve_id=item.get("cve_id"),
+            ghsa_id=item.get("ghsa_id"),
+            osv_id=item.get("osv_id"),
+            aliases=item.get("aliases") or [],
+            ecosystem=eco,
+            package_name=pkg,
+            title=item.get("title"),
+            summary=item.get("description") or item.get("summary"),
+            severity=item.get("severity") or "UNKNOWN",
+            cvss_score=item.get("cvss_score"),
+            affected_versions=item.get("affected_versions") or [],
+            affected_ranges=item.get("affected_ranges") or [],
+            fixed_versions=item.get("fixed_versions") or [],
+            references=item.get("references") or [],
+            is_kev=bool(item.get("is_kev", False)),
+            kev_metadata=item.get("kev_metadata"),
+            is_withdrawn=is_withdrawn,
+            is_rejected=is_rejected,
+            advisory_status=adv_status,
+            published_at=pub_dt,
+            source_updated_at=src_upd,
+            last_fetched_at=fetched_dt,
+            last_validated_at=validated_dt,
+            raw_metadata=row_raw,
+        )
+        try:
+            with db.begin_nested():
+                db.add(row)
+                db.flush()
+            upserted += 1
+        except IntegrityError:
+            # Concurrent worker inserted the same composite advisory key; re-read and apply monotonic rules
+            raced_existing = (
+                db.query(VulnerabilityAdvisory)
+                .filter(
+                    VulnerabilityAdvisory.source == source,
+                    VulnerabilityAdvisory.source_advisory_id == adv_id,
+                    VulnerabilityAdvisory.ecosystem == eco,
+                    VulnerabilityAdvisory.package_name == pkg,
+                )
+                .first()
+            )
+            if not raced_existing:
+                raise
+            if _apply_advisory_update_to_row(raced_existing, item, batch_snaps, now):
+                upserted += 1
+            else:
+                skipped_stale += 1
+
+    db.commit()
+    return {"fetched": len(records), "upserted": upserted, "skipped_stale": skipped_stale}
+
+
+def touch_validated_advisories(
+    db: Session,
+    *,
+    source: str,
+    advisory_ids: list[str],
+    validated_at: Optional[datetime] = None,
+) -> int:
+    """Refresh last_validated_at and last_fetched_at for advisories confirmed unchanged by upstream."""
+    clean_ids = sorted({str(i).strip() for i in advisory_ids if i and str(i).strip()})
+    src = (source or "").strip().lower()
+    if not src or not clean_ids:
+        return 0
+    ts = _norm_naive_dt(validated_at) or _naive_utc_now()
+    updated = 0
+    for i in range(0, len(clean_ids), 200):
+        chunk = clean_ids[i : i + 200]
+        count = (
+            db.query(VulnerabilityAdvisory)
+            .filter(
+                VulnerabilityAdvisory.source == src,
+                VulnerabilityAdvisory.source_advisory_id.in_(chunk),
+            )
+            .update(
+                {
+                    VulnerabilityAdvisory.last_validated_at: ts,
+                    VulnerabilityAdvisory.last_fetched_at: ts,
+                },
+                synchronize_session=False,
+            )
+        )
+        updated += int(count or 0)
+    if updated:
+        db.commit()
+    return updated
+
+
+def query_normalized_advisories(
+    db: Session,
+    *,
+    ecosystem: str,
+    package_name: str,
+    sources: Optional[list[str]] = None,
+    include_inactive: bool = False,
+    include_global_package_match: bool = False,
+) -> list[VulnerabilityAdvisory]:
+    """Query cached normalized advisories by package name and ecosystem."""
+    pkg_lower = (package_name or "").strip().lower()
+    if not pkg_lower:
+        return []
+    q = db.query(VulnerabilityAdvisory).filter(VulnerabilityAdvisory.package_name == pkg_lower)
+    eco_clean = (ecosystem or "").strip()
+    if eco_clean and eco_clean.upper() != "UNKNOWN":
+        allowed_ecos = [eco_clean, eco_clean.lower(), eco_clean.upper()]
+        if eco_clean.lower() == "pypi":
+            allowed_ecos.extend(["PyPI", "pypi", "PIP"])
+        elif eco_clean.lower() == "npm":
+            allowed_ecos.extend(["npm", "NPM"])
+        if include_global_package_match:
+            allowed_ecos.append("GLOBAL")
+        q = q.filter(VulnerabilityAdvisory.ecosystem.in_(list(dict.fromkeys(allowed_ecos))))
+    if sources:
+        q = q.filter(VulnerabilityAdvisory.source.in_([s.lower() for s in sources]))
+    if not include_inactive:
+        q = q.filter(
+            VulnerabilityAdvisory.advisory_status == "ACTIVE",
+            VulnerabilityAdvisory.is_withdrawn.is_(False),
+            VulnerabilityAdvisory.is_rejected.is_(False),
+        )
+    return q.all()
+
+
+def query_advisories_by_identifiers(
+    db: Session,
+    *,
+    identifiers: list[str],
+    sources: Optional[list[str]] = None,
+    include_inactive: bool = True,
+) -> list[VulnerabilityAdvisory]:
+    """Query cached normalized advisories by canonical CVE/GHSA/OSV/source identifier."""
+    clean_ids = sorted({str(i).strip().upper() for i in (identifiers or []) if i and str(i).strip()})
+    if not clean_ids:
+        return []
+    matched: list[VulnerabilityAdvisory] = []
+    seen_ids: set[str] = set()
+    lower_sources = [s.lower() for s in sources] if sources else None
+    for i in range(0, len(clean_ids), 100):
+        chunk = clean_ids[i : i + 100]
+        q = db.query(VulnerabilityAdvisory).filter(
+            or_(
+                VulnerabilityAdvisory.cve_id.in_(chunk),
+                VulnerabilityAdvisory.ghsa_id.in_(chunk),
+                VulnerabilityAdvisory.osv_id.in_(chunk),
+                VulnerabilityAdvisory.source_advisory_id.in_(chunk),
+            )
+        )
+        if lower_sources:
+            q = q.filter(VulnerabilityAdvisory.source.in_(lower_sources))
+        if not include_inactive:
+            q = q.filter(
+                VulnerabilityAdvisory.advisory_status == "ACTIVE",
+                VulnerabilityAdvisory.is_withdrawn.is_(False),
+                VulnerabilityAdvisory.is_rejected.is_(False),
+            )
+        for row in q.all():
+            if row.id not in seen_ids:
+                seen_ids.add(row.id)
+                matched.append(row)
+    return matched
+
+
+def get_targeted_checks_map(
+    db: Session,
+    *,
+    sources: list[str],
+    identifiers: list[str],
+) -> dict[tuple[str, str], IntelligenceTargetedCheck]:
+    """Return latest cached targeted-lookup status rows keyed by (source, UPPER_IDENTIFIER)."""
+    clean_srcs = sorted({s.strip().lower() for s in (sources or []) if s and s.strip()})
+    clean_ids = sorted({str(i).strip().upper() for i in (identifiers or []) if i and str(i).strip()})
+    if not clean_srcs or not clean_ids:
+        return {}
+    out: dict[tuple[str, str], IntelligenceTargetedCheck] = {}
+    for i in range(0, len(clean_ids), 100):
+        chunk = clean_ids[i : i + 100]
+        rows = (
+            db.query(IntelligenceTargetedCheck)
+            .filter(
+                IntelligenceTargetedCheck.source.in_(clean_srcs),
+                IntelligenceTargetedCheck.identifier.in_(chunk),
+            )
+            .all()
+        )
+        for row in rows:
+            out[(row.source.lower(), row.identifier.upper())] = row
+    return out
+
+
+def record_targeted_check_results(db: Session, entries: list[dict]) -> int:
+    """Atomically upsert targeted per-(source, identifier) revalidation results safely under concurrency."""
+    if not entries:
+        return 0
+    now = _naive_utc_now()
+    deduped: dict[tuple[str, str], dict] = {}
+    for item in entries:
+        src = str(item.get("source") or "").strip().lower()
+        ident = str(item.get("identifier") or "").strip().upper()
+        status = str(item.get("check_status") or "").strip().upper()
+        if not src or not ident or status not in ("FOUND", "NOT_FOUND", "ERROR"):
+            continue
+        deduped[(src, ident)] = {
+            "source": src,
+            "identifier": ident,
+            "check_status": status,
+            "last_checked_at": _norm_naive_dt(item.get("last_checked_at")) or now,
+            "source_updated_at": _norm_naive_dt(item.get("source_updated_at")),
+            "detail": str(item.get("detail"))[:300] if item.get("detail") else None,
+        }
+    if not deduped:
+        return 0
+
+    ins_builder = _dialect_insert(db, IntelligenceTargetedCheck)
+    saved = 0
+    for (src, ident) in sorted(deduped):
+        vals = deduped[(src, ident)]
+        row_id = _deterministic_id("tch", src, ident)
+        if ins_builder is not None:
+            stmt = ins_builder.values(
+                id=row_id,
+                source=src,
+                identifier=ident,
+                check_status=vals["check_status"],
+                last_checked_at=vals["last_checked_at"],
+                source_updated_at=vals["source_updated_at"],
+                detail=vals["detail"],
+            )
+            # Atomic dialect ON CONFLICT DO UPDATE prevents duplicate-key IntegrityErrors across concurrent workers
+            # and never overwrites a previously known source_updated_at with empty error/not-found metadata.
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["source", "identifier"],
+                set_={
+                    "check_status": stmt.excluded.check_status,
+                    "last_checked_at": stmt.excluded.last_checked_at,
+                    "source_updated_at": func.coalesce(
+                        stmt.excluded.source_updated_at,
+                        IntelligenceTargetedCheck.source_updated_at,
+                    ),
+                    "detail": stmt.excluded.detail,
+                },
+            )
+            try:
+                with db.begin_nested():
+                    db.execute(stmt)
+            except IntegrityError:
+                # On PostgreSQL concurrent initial inserts, pkey(id) may conflict before uq_targeted_check_source_id;
+                # once the concurrent winner commits, re-executing ON CONFLICT DO UPDATE updates cleanly.
+                with db.begin_nested():
+                    db.execute(stmt)
+            saved += 1
+            continue
+
+        # Fallback for other SQL dialects using savepoint recovery
+        existing = (
+            db.query(IntelligenceTargetedCheck)
+            .filter(
+                IntelligenceTargetedCheck.source == src,
+                IntelligenceTargetedCheck.identifier == ident,
+            )
+            .first()
+        )
+        if existing:
+            existing.check_status = vals["check_status"]
+            existing.last_checked_at = vals["last_checked_at"]
+            if vals["source_updated_at"] is not None:
+                existing.source_updated_at = vals["source_updated_at"]
+            existing.detail = vals["detail"]
+            saved += 1
+        else:
+            try:
+                with db.begin_nested():
+                    db.add(
+                        IntelligenceTargetedCheck(
+                            id=row_id,
+                            source=src,
+                            identifier=ident,
+                            check_status=vals["check_status"],
+                            last_checked_at=vals["last_checked_at"],
+                            source_updated_at=vals["source_updated_at"],
+                            detail=vals["detail"],
+                        )
+                    )
+                    db.flush()
+            except IntegrityError:
+                raced = (
+                    db.query(IntelligenceTargetedCheck)
+                    .filter(
+                        IntelligenceTargetedCheck.source == src,
+                        IntelligenceTargetedCheck.identifier == ident,
+                    )
+                    .first()
+                )
+                if not raced:
+                    raise
+                raced.check_status = vals["check_status"]
+                raced.last_checked_at = vals["last_checked_at"]
+                if vals["source_updated_at"] is not None:
+                    raced.source_updated_at = vals["source_updated_at"]
+                raced.detail = vals["detail"]
+            saved += 1
+    db.commit()
+    return saved
+
+
+def get_active_kev_map(db: Session, cve_ids: Optional[list[str]] = None) -> dict[str, dict]:
+    """Lookup active CISA KEV metadata keyed strictly by CVE ID."""
+    q = db.query(VulnerabilityAdvisory).filter(
+        VulnerabilityAdvisory.source == "cisa_kev",
+        VulnerabilityAdvisory.is_kev.is_(True),
+        VulnerabilityAdvisory.advisory_status == "ACTIVE",
+    )
+    if cve_ids is not None:
+        normalized = sorted({c.strip().upper() for c in cve_ids if c and isinstance(c, str)})
+        if not normalized:
+            return {}
+        q = q.filter(VulnerabilityAdvisory.cve_id.in_(normalized))
+    rows = q.all()
+    return {
+        (r.cve_id or r.source_advisory_id).upper(): (r.kev_metadata or {"cve_id": r.cve_id})
+        for r in rows
+        if r.cve_id or r.source_advisory_id
+    }
+

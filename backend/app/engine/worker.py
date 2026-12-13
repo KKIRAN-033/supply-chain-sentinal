@@ -215,18 +215,43 @@ def execute_scan_job(
 
 
 class ScanWorkerLoop:
-    """Lightweight in-process durable worker loop for queued & recovered ScanJobs."""
+    """Lightweight in-process durable worker loop for queued ScanJobs & leased intelligence sync."""
 
     def __init__(self, poll_interval: float = 2.0):
         self._poll_interval = poll_interval
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self.started_at: Optional[str] = None
+        self.last_heartbeat_at: Optional[str] = None
+        self.last_cycle_success_at: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self._last_intel_check: float = 0.0
+
+    def is_alive(self) -> bool:
+        return bool(self._thread and self._thread.is_alive() and not self._stop_event.is_set())
+
+    def get_status(self) -> dict:
+        running = self.is_alive()
+        return {
+            "active": running,
+            "worker_alive": running,
+            "worker_id": _WORKER_INSTANCE_ID,
+            "started_at": self.started_at,
+            "last_heartbeat_at": self.last_heartbeat_at,
+            "last_cycle_success_at": self.last_cycle_success_at,
+            "last_error": self.last_error,
+            "poll_interval_seconds": self._poll_interval,
+        }
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        from app.core.security import utc_now
+
         self._stop_event.clear()
+        self.started_at = utc_now().isoformat()
+        self.last_heartbeat_at = self.started_at
         self._thread = threading.Thread(target=self._run, name="sentinel-scan-worker", daemon=True)
         self._thread.start()
         logger.info("Durable scan worker loop started")
@@ -242,8 +267,14 @@ class ScanWorkerLoop:
         logger.info("Durable scan worker loop stopped")
 
     def _run(self) -> None:
+        import time as _time
+        from app.core.security import utc_now
+
         while not self._stop_event.is_set():
             try:
+                now_iso = utc_now().isoformat()
+                self.last_heartbeat_at = now_iso
+
                 db = db_base.SessionLocal()
                 try:
                     queued = repo.list_queued_scan_jobs(db, limit=5)
@@ -255,7 +286,23 @@ class ScanWorkerLoop:
                     if self._stop_event.is_set():
                         break
                     execute_scan_job(sid)
+
+                # Leased periodic intelligence synchronization (safe across multiple Uvicorn workers)
+                is_test_env = (settings.ENVIRONMENT or "").lower() in ("test", "testing")
+                if (
+                    getattr(settings, "ENABLE_INTELLIGENCE_SCHEDULER", True)
+                    and not is_test_env
+                    and (_time.monotonic() - self._last_intel_check) >= 30.0
+                ):
+                    self._last_intel_check = _time.monotonic()
+                    from app.engine.intelligence.sync_service import sync_due_sources
+
+                    sync_due_sources(worker_id=_WORKER_INSTANCE_ID)
+
+                self.last_cycle_success_at = utc_now().isoformat()
+                self.last_error = None
             except Exception as exc:
+                self.last_error = str(exc)[:300]
                 logger.warning(f"Scan worker poll error: {exc}")
 
             self._wake_event.wait(timeout=self._poll_interval)

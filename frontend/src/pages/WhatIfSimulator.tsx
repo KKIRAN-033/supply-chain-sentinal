@@ -246,19 +246,24 @@ export default function WhatIfSimulator() {
                 </div>
               </div>
 
-              {/* Explanation Banner */}
-              <div className="p-4 rounded-lg bg-sentinel-accent/10 border border-sentinel-accent/30 text-xs text-sentinel-accent-glow leading-relaxed">
-                <p className="font-semibold text-white mb-1">Deterministic Model Result:</p>
-                {simResult.explanation}
+              {/* Hypothetical Notice & Explanation Banner */}
+              <div className="p-4 rounded-lg bg-sentinel-accent/10 border border-sentinel-accent/30 text-xs text-sentinel-accent-glow leading-relaxed space-y-1.5">
+                <p className="font-semibold text-white">
+                  {simResult.is_hypothetical ? 'Hypothetical Deterministic Simulation:' : 'Deterministic Model Result:'}
+                </p>
+                <p>{simResult.explanation}</p>
+                {simResult.simulation_notice && (
+                  <p className="text-[11px] text-amber-300 pt-1">{simResult.simulation_notice}</p>
+                )}
               </div>
 
-              {/* Mitigated Findings */}
-              <div className="space-y-2">
+              {/* Mitigated & Remaining Findings */}
+              <div className="space-y-3">
                 <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">
                   Findings Mitigated ({simResult.mitigated_count})
                 </h3>
                 {simResult.mitigated_findings.length === 0 ? (
-                  <p className="text-xs text-gray-500 italic">No existing findings on this component were eliminated.</p>
+                  <p className="text-xs text-gray-500 italic">No existing findings on this component were verified mitigated by this target version.</p>
                 ) : (
                   <ul className="space-y-1.5">
                     {simResult.mitigated_findings.map((item: string, i: number) => (
@@ -267,6 +272,20 @@ export default function WhatIfSimulator() {
                       </li>
                     ))}
                   </ul>
+                )}
+                {Array.isArray(simResult.unmitigated_findings) && simResult.unmitigated_findings.length > 0 && (
+                  <div className="pt-2 space-y-1.5">
+                    <h4 className="text-xs font-bold text-amber-300 uppercase tracking-wider">
+                      Unresolved Component Findings ({simResult.unmitigated_count ?? simResult.unmitigated_findings.length})
+                    </h4>
+                    <ul className="space-y-1">
+                      {simResult.unmitigated_findings.map((u: any, idx: number) => (
+                        <li key={idx} className="text-xs text-amber-200/90">
+                          • <strong>{u.title || u.cve_id}</strong>: {u.reason}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 )}
               </div>
             </div>

@@ -5,11 +5,13 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import relationship
 
@@ -113,6 +115,7 @@ class Project(Base):
     environment = Column(String, default="production")
     criticality = Column(String, default="medium")
     created_at = Column(DateTime, default=utc_now)
+    archived_at = Column(DateTime, nullable=True, index=True)
 
     organization = relationship("Organization", back_populates="projects")
     scans = relationship("Scan", back_populates="project", cascade="all, delete-orphan")
@@ -145,6 +148,7 @@ class Scan(Base):
     spec_version = Column(String, nullable=True)
     serial_number = Column(String, nullable=True)
     provenance = Column(JSON, nullable=True)
+    intelligence_provenance = Column(JSON, nullable=True)
     metrics_breakdown = Column(JSON, nullable=True)
     raw_content_deleted = Column(Boolean, default=False)
     created_at = Column(DateTime, default=utc_now)
@@ -167,7 +171,7 @@ class ScanJob(Base):
     raw_content = Column(Text, nullable=False, default="")
     attempts = Column(Integer, nullable=False, default=0)
     max_attempts = Column(Integer, nullable=False, default=3)
-    lease_generation = Column(Integer, nullable=False, default=0)
+    lease_generation = Column(Integer, nullable=False, default=0, server_default=text("0"))
     locked_by = Column(String, nullable=True)
     locked_at = Column(DateTime, nullable=True)
     last_error = Column(Text, nullable=True)
@@ -284,3 +288,112 @@ class AuditLog(Base):
     created_at = Column(DateTime, default=utc_now)
 
     organization = relationship("Organization", back_populates="audit_logs")
+
+
+class VulnerabilityAdvisory(Base):
+    """Normalized, deduplicated upstream vulnerability advisory & KEV intelligence record."""
+
+    __tablename__ = "vulnerability_advisories"
+    __table_args__ = (
+        UniqueConstraint(
+            "source",
+            "source_advisory_id",
+            "ecosystem",
+            "package_name",
+            name="uq_vuln_adv_src_id_pkg",
+        ),
+        Index("ix_vuln_adv_eco_pkg", "ecosystem", "package_name"),
+        Index("ix_vuln_adv_cve_status", "cve_id", "advisory_status"),
+    )
+
+    id = Column(String, primary_key=True)
+    source = Column(String, nullable=False, index=True)  # osv, ghsa, nvd, cisa_kev, local
+    source_advisory_id = Column(String, nullable=False, index=True)
+    cve_id = Column(String, nullable=True, index=True)
+    ghsa_id = Column(String, nullable=True, index=True)
+    osv_id = Column(String, nullable=True, index=True)
+    aliases = Column(JSON, default=list)
+    ecosystem = Column(String, nullable=False, index=True)  # npm, PyPI, Maven, Go, GLOBAL
+    package_name = Column(String, nullable=False, index=True)  # canonical lowercase package name or cve
+    title = Column(String, nullable=True)
+    summary = Column(Text, nullable=True)
+    severity = Column(String, default="UNKNOWN")
+    cvss_score = Column(Float, nullable=True)
+    affected_versions = Column(JSON, default=list)  # list of version constraint strings
+    affected_ranges = Column(JSON, default=list)  # structured upstream range specs
+    fixed_versions = Column(JSON, default=list)  # verified fixed version strings only
+    references = Column(JSON, default=list)
+    is_kev = Column(Boolean, default=False, index=True)
+    kev_metadata = Column(JSON, nullable=True)
+    is_withdrawn = Column(Boolean, default=False, index=True)
+    is_rejected = Column(Boolean, default=False, index=True)
+    advisory_status = Column(String, default="ACTIVE", index=True)  # ACTIVE, WITHDRAWN, REJECTED
+    published_at = Column(DateTime, nullable=True)
+    source_updated_at = Column(DateTime, nullable=True, index=True)
+    last_fetched_at = Column(DateTime, nullable=False, default=utc_now)
+    last_validated_at = Column(DateTime, nullable=True)
+    raw_metadata = Column(JSON, nullable=True)
+
+
+class IntelligenceSourceState(Base):
+    """Per-source synchronization state, freshness timestamps, and DB-leased lock."""
+
+    __tablename__ = "intelligence_source_states"
+
+    source = Column(String, primary_key=True)  # osv, ghsa, nvd, cisa_kev
+    enabled = Column(Boolean, nullable=False, default=True)
+    status = Column(String, nullable=False, default="STALE", index=True)  # FRESH, STALE, SYNCING, DEGRADED, UNAVAILABLE
+    sync_interval_seconds = Column(Integer, nullable=False, default=900)
+    last_attempt_at = Column(DateTime, nullable=True)
+    last_success_at = Column(DateTime, nullable=True)
+    last_source_update_at = Column(DateTime, nullable=True)
+    source_cursor = Column(String, nullable=True)
+    next_scheduled_sync_at = Column(DateTime, nullable=True, index=True)
+    last_duration_ms = Column(Float, nullable=True)
+    records_fetched = Column(Integer, default=0)
+    records_updated = Column(Integer, default=0)
+    consecutive_failures = Column(Integer, default=0)
+    last_error = Column(Text, nullable=True)
+    catalog_version = Column(String, nullable=True)
+    lease_owner = Column(String, nullable=True)
+    lease_generation = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    lease_expires_at = Column(DateTime, nullable=True, index=True)
+    worker_heartbeat_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=utc_now)
+
+
+class IntelligenceSyncHistory(Base):
+    """Persistent audit trail of intelligence synchronization executions."""
+
+    __tablename__ = "intelligence_sync_history"
+
+    id = Column(String, primary_key=True)
+    source = Column(String, nullable=False, index=True)
+    trigger = Column(String, nullable=False, default="scheduled")  # scheduled, manual, scan_time, startup
+    triggered_by = Column(String, nullable=True)
+    status = Column(String, nullable=False, index=True)  # RUNNING, SUCCESS, DEGRADED, FAILED
+    started_at = Column(DateTime, nullable=False, default=utc_now, index=True)
+    completed_at = Column(DateTime, nullable=True)
+    duration_ms = Column(Float, nullable=True)
+    records_fetched = Column(Integer, default=0)
+    records_upserted = Column(Integer, default=0)
+    source_updated_at = Column(DateTime, nullable=True)
+    error_message = Column(Text, nullable=True)
+    details = Column(JSON, nullable=True)
+
+
+class IntelligenceTargetedCheck(Base):
+    """Per-(source, advisory_identifier) targeted revalidation cache avoiding unbounded scan API requests."""
+
+    __tablename__ = "intelligence_targeted_checks"
+    __table_args__ = (
+        UniqueConstraint("source", "identifier", name="uq_targeted_check_source_id"),
+    )
+
+    id = Column(String, primary_key=True)
+    source = Column(String, nullable=False, index=True)  # ghsa, nvd, cve_cna
+    identifier = Column(String, nullable=False, index=True)  # canonical uppercase GHSA-... or CVE-...
+    check_status = Column(String, nullable=False, index=True)  # FOUND, NOT_FOUND, ERROR
+    last_checked_at = Column(DateTime, nullable=False, default=utc_now, index=True)
+    source_updated_at = Column(DateTime, nullable=True)
+    detail = Column(String, nullable=True)

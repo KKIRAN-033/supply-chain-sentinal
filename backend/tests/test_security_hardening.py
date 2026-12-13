@@ -533,13 +533,44 @@ def test_production_config_validation_fails_closed():
         TRUSTED_HOSTS=["sentinel.example.com"],
     ).validate_production_security()
 
-    # Verify render.yaml deploys PostgreSQL (not free tier / SQLite)
+    # Verify render.yaml deploys external Neon PostgreSQL via secret env var (no Render-managed DB, SQLite, or free tier)
     render_cfg = (Path(__file__).resolve().parents[2] / "render.yaml").read_text(encoding="utf-8")
-    assert "databases:" in render_cfg
-    assert "fromDatabase:" in render_cfg
+    assert "databases:" not in render_cfg
+    assert "fromDatabase:" not in render_cfg
     assert "sqlite" not in render_cfg.lower()
-    assert "plan: free" not in render_cfg
-    assert "SCS_ALLOW_PUBLIC_BOOTSTRAP" in render_cfg
+    assert "plan: free" not in render_cfg.lower()
+
+    # Parse envVars strictly under the sentinel-backend service block
+    backend_env_vars = {}
+    in_backend_service = False
+    in_env_vars = False
+    current_key = None
+    for raw_line in render_cfg.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- type:") or (not raw_line[0].isspace()):
+            in_backend_service = False
+            in_env_vars = False
+            current_key = None
+        elif stripped == "name: sentinel-backend":
+            in_backend_service = True
+        elif in_backend_service and stripped == "envVars:":
+            in_env_vars = True
+        elif in_env_vars and stripped.startswith("- key:"):
+            current_key = stripped.split(":", 1)[1].strip()
+            backend_env_vars[current_key] = {}
+        elif in_env_vars and current_key and ":" in stripped:
+            attr, val = [part.strip() for part in stripped.split(":", 1)]
+            backend_env_vars[current_key][attr] = val
+
+    assert backend_env_vars.get("SCS_DATABASE_URL", {}).get("sync") == "false"
+    assert backend_env_vars.get("SCS_ALLOW_PUBLIC_BOOTSTRAP", {}).get("value") == "false"
+    assert backend_env_vars.get("SCS_SECRET_KEY", {}).get("sync") == "false"
+    assert backend_env_vars.get("SCS_CORS_ORIGINS", {}).get("sync") == "false"
+    assert backend_env_vars.get("SCS_TRUSTED_HOSTS", {}).get("sync") == "false"
+    assert "python -m app.db.init_schema" in render_cfg
+    assert "SCS_SKIP_STARTUP_INIT_DB=1 uvicorn" in render_cfg
 
 
 def test_rbac_and_cross_organization_ownership_isolation(client, admin_headers, analyst_headers, viewer_headers):

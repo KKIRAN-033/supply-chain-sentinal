@@ -8,10 +8,10 @@ The LLM/AI NEVER determines risk scores, severities, or policy decisions.
 It only produces descriptive explanations based on deterministic evidence.
 """
 import logging
-import httpx
 from typing import Optional
 
 from app.core.config import settings
+from app.engine.ai.providers import NVIDIANIMProvider
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +22,8 @@ class ExplainabilityService:
     @staticmethod
     def generate_explanation(scan_report: dict) -> dict:
         """Synthesize explainability from canonical scan report data.
-        
-        Always produces deterministic explanation. Enriches with Ollama if enabled and reachable.
+
+        Always produces deterministic explanation. Enriches with NVIDIA NIM if configured and reachable.
         """
         summary = scan_report.get("summary", {})
         findings = scan_report.get("findings", [])
@@ -75,44 +75,26 @@ class ExplainabilityService:
             "llm_status": "disabled" if not settings.ENABLE_LLM else "offline",
         }
 
-        # 3. Optional LLM narrative (strictly non-authoritative)
-        if settings.ENABLE_LLM:
-            try:
-                if not settings.DEEPSEEK_API_KEY:
-                    logger.warning("DEEPSEEK_API_KEY is not set. Cannot fetch explanation.")
-                    result["llm_status"] = "offline"
-                    return result
+        # 3. Optional NVIDIA NIM narrative (strictly non-authoritative)
+        provider = NVIDIANIMProvider()
+        result["llm_provider"] = provider.name if provider.is_available() else "deterministic-security-analyst"
+        if settings.ENABLE_LLM or provider.is_available():
+            if not provider.is_available():
+                logger.warning("SCS_NVIDIA_NIM_API_KEY is not configured. Using deterministic explanation.")
+                result["llm_status"] = "offline"
+                return result
 
-                prompt = (
-                    f"You are a security explainability assistant. Summarize this deterministic security evidence in 2 sentences. "
-                    f"DO NOT invent facts or change numbers. "
-                    f"Score: {score}/100 ({level}). Primary driver: {top_category}. Policy: {policy}. Critical issues: {critical_count}."
-                )
-                payload = {
-                    "model": settings.DEEPSEEK_MODEL,
-                    "messages": [
-                        {"role": "system", "content": "You are a helpful security assistant."},
-                        {"role": "user", "content": prompt}
-                    ],
-                    "stream": False,
-                }
-                headers = {
-                    "Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}",
-                    "Content-Type": "application/json"
-                }
-                with httpx.Client(timeout=5.0) as client:
-                    resp = client.post(settings.DEEPSEEK_API_URL, json=payload, headers=headers)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        llm_resp = data.get("choices", [])[0].get("message", {}).get("content", "").strip() if data.get("choices") else ""
-                        if llm_resp:
-                            result["llm_summary"] = llm_resp
-                            result["llm_status"] = "online"
-                    else:
-                        logger.error(f"DeepSeek API error: {resp.status_code} {resp.text}")
-                        result["llm_status"] = "unavailable"
-            except Exception as e:
-                logger.error(f"DeepSeek unavailable or timed out: {e}")
+            system_prompt = "You are a concise application security explainability assistant."
+            prompt = (
+                f"Summarize this deterministic security evidence in 2 sentences. "
+                f"DO NOT invent facts or change numbers. "
+                f"Score: {score}/100 ({level}). Primary driver: {top_category}. Policy: {policy}. Critical issues: {critical_count}."
+            )
+            llm_resp = provider.generate(prompt=prompt, system_prompt=system_prompt, expect_json=False)
+            if llm_resp:
+                result["llm_summary"] = llm_resp
+                result["llm_status"] = "online"
+            else:
                 result["llm_status"] = "unavailable"
 
         return result

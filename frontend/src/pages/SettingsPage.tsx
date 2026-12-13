@@ -1,8 +1,20 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { api } from '../api/client';
 
 export default function SettingsPage() {
   const [apiKey, setApiKey] = useState(localStorage.getItem('sentinel_api_key') || '');
   const [saved, setSaved] = useState(false);
+  const [intelStatus, setIntelStatus] = useState<string>('Checking...');
+  const [aiStatusText, setAiStatusText] = useState<string>('Checking...');
+
+  useEffect(() => {
+    api.getIntelligenceStatus()
+      .then(res => setIntelStatus(`${res.overall_status} (OSV/GHSA/NVD/KEV)`))
+      .catch(() => setIntelStatus('Unavailable (sign in to inspect)'));
+    api.getAIStatus()
+      .then(res => setAiStatusText(`${res.provider}${res.model ? ` (${res.model})` : ''}`))
+      .catch(() => setAiStatusText('Unavailable'));
+  }, []);
 
   const handleSaveKey = () => {
     localStorage.setItem('sentinel_api_key', apiKey);
@@ -66,9 +78,13 @@ export default function SettingsPage() {
               <span className="text-gray-400">Emergency JSON Fallback:</span>
               <span className="text-gray-300 font-semibold">Active at backend/data/json_fallback/</span>
             </div>
+            <div className="flex justify-between py-1.5 border-b border-sentinel-border">
+              <span className="text-gray-400">Intelligence Status:</span>
+              <span className="text-white font-semibold">{intelStatus}</span>
+            </div>
             <div className="flex justify-between py-1.5">
-              <span className="text-gray-400">Intelligence Source:</span>
-              <span className="text-white font-semibold">OSV.dev Network API (Live)</span>
+              <span className="text-gray-400">AI Security Analyst:</span>
+              <span className="text-white font-semibold">{aiStatusText}</span>
             </div>
           </div>
         </div>

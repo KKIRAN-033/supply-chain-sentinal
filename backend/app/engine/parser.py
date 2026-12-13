@@ -178,6 +178,21 @@ def extract_provenance(raw_content: str, fmt: InputFormat) -> dict:
 
 # ---------- 1. CycloneDX JSON ----------
 
+def _infer_cyclonedx_ecosystem(comp: dict, purl: str = "") -> str:
+    """Determine CycloneDX component ecosystem strictly from PURL first, then properties (never group/language)."""
+    from_purl = _ecosystem_from_purl(purl)
+    if from_purl:
+        return from_purl
+    for prop in comp.get("properties") or []:
+        if not isinstance(prop, dict):
+            continue
+        pname = str(prop.get("name") or "").lower()
+        pval = str(prop.get("value") or "").strip().lower()
+        if any(k in pname for k in ("ecosystem", "package:type")) and pval:
+            return pval
+    return "generic"
+
+
 def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
     data = json.loads(raw)
     components = []
@@ -190,13 +205,23 @@ def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
     if root_comp_data and isinstance(root_comp_data, dict):
         r_name = root_comp_data.get("name", "application")
         r_version = root_comp_data.get("version", "")
-        r_purl = root_comp_data.get("purl", "") or _generate_purl("npm", r_name, r_version)
+        r_purl = root_comp_data.get("purl", "")
+        r_eco = _infer_cyclonedx_ecosystem(root_comp_data, r_purl)
+        if not r_purl:
+            child_ecos = {
+                _ecosystem_from_purl(c.get("purl", ""))
+                for c in data.get("components", [])
+                if isinstance(c, dict) and _ecosystem_from_purl(c.get("purl", ""))
+            }
+            if len(child_ecos) == 1:
+                r_eco = next(iter(child_ecos))
+            r_purl = _generate_purl(r_eco, r_name, r_version)
         root_ref = root_comp_data.get("bom-ref") or r_purl or r_name
         root_comp = CanonicalComponent(
             component_id=root_ref,
             name=r_name,
             version=r_version,
-            ecosystem=_ecosystem_from_purl(r_purl) or "generic",
+            ecosystem=r_eco,
             purl=r_purl,
             scope="root",
             is_direct=True,
@@ -208,12 +233,12 @@ def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
             comp_by_ref[r_purl] = root_comp
         comp_by_ref[r_name] = root_comp
 
-    # 2. Components list
+    # 2. Components list — default is_direct=False unless relationships explicitly establish directness
     for comp in data.get("components", []):
         name = comp.get("name", "")
         version = comp.get("version", "")
         purl = comp.get("purl", "")
-        ecosystem = _ecosystem_from_purl(purl) or comp.get("group", "") or "generic"
+        ecosystem = _infer_cyclonedx_ecosystem(comp, purl)
         scope = comp.get("scope", "required")
         scope_mapped = "development" if scope == "optional" else "runtime"
         bom_ref = comp.get("bom-ref") or purl or name
@@ -232,7 +257,7 @@ def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
             ecosystem=ecosystem,
             purl=purl or _generate_purl(ecosystem, name, version),
             scope=scope_mapped,
-            is_direct=True,
+            is_direct=False,
             licenses=licenses,
             dependencies=[],
         )
@@ -245,12 +270,14 @@ def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
     # 3. Explicit dependency relationships from "dependencies" array
     dep_entries = data.get("dependencies", [])
     all_child_refs = set()
+    has_explicit_edges = False
     for dep_entry in dep_entries:
         parent_ref = dep_entry.get("ref", "")
         depends_on = dep_entry.get("dependsOn", [])
-        if parent_ref in comp_by_ref:
+        if parent_ref in comp_by_ref and depends_on:
             parent_comp = comp_by_ref[parent_ref]
             for child_ref in depends_on:
+                has_explicit_edges = True
                 all_child_refs.add(child_ref)
                 if child_ref in comp_by_ref:
                     child_comp = comp_by_ref[child_ref]
@@ -260,16 +287,17 @@ def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
                 else:
                     parent_comp.dependencies.append(child_ref)
 
-    # Set is_direct: if a component is depended on by another non-root component, mark transitive
-    if root_ref and root_ref in comp_by_ref:
+    if root_ref and root_ref in comp_by_ref and has_explicit_edges:
         root_deps = set(comp_by_ref[root_ref].dependencies)
         for c in components:
             if c != comp_by_ref[root_ref]:
                 c.is_direct = (c.purl in root_deps or c.name in root_deps or c.component_id in root_deps)
-    elif all_child_refs:
+    elif has_explicit_edges:
         for c in components:
-            if c.component_id in all_child_refs and c.dependencies:
-                pass
+            if c.scope != "root" and (c.purl in all_child_refs or c.component_id in all_child_refs or c.name in all_child_refs):
+                c.is_direct = False
+            elif c.scope != "root" and c.dependencies:
+                c.is_direct = True
 
     return components
 
@@ -309,7 +337,7 @@ def _parse_spdx(raw: str) -> list[CanonicalComponent]:
             version=version,
             ecosystem=ecosystem,
             purl=purl or _generate_purl(ecosystem, name, version),
-            is_direct=True,
+            is_direct=False,
             licenses=licenses,
             dependencies=[],
         )
@@ -319,7 +347,7 @@ def _parse_spdx(raw: str) -> list[CanonicalComponent]:
             spdx_map[purl] = c
         spdx_map[name] = c
 
-    # Parse relationships: DEPENDS_ON, CONTAINS, DEPENDENCY_OF
+    # Parse relationships: DEPENDS_ON, CONTAINS, DEPENDENCY_OF, DESCRIBES
     for rel in relationships:
         elem = rel.get("spdxElementId", "")
         rel_type = rel.get("relationshipType", "")
@@ -328,12 +356,15 @@ def _parse_spdx(raw: str) -> list[CanonicalComponent]:
         parent_id = None
         child_id = None
 
-        if rel_type in ("DEPENDS_ON", "CONTAINS"):
+        if rel_type in ("DEPENDS_ON", "CONTAINS", "DESCRIBES"):
             parent_id = elem
             child_id = related
         elif rel_type in ("DEPENDENCY_OF", "CONTAINED_BY"):
             parent_id = related
             child_id = elem
+
+        if parent_id == "SPDXRef-DOCUMENT" and child_id in spdx_map:
+            spdx_map[child_id].is_direct = True
 
         if parent_id and child_id and parent_id in spdx_map:
             parent_comp = spdx_map[parent_id]

@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.security import (
+    get_authorized_active_project,
     get_authorized_project,
     get_current_principal,
     require_roles,
@@ -105,8 +106,8 @@ def generate_ai_policy(
     principal: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    """Generate and apply a tailored security policy for the authorized project."""
-    project = get_authorized_project(db, project_id, principal)
+    """Generate and apply a tailored security policy for the authorized active project."""
+    project = get_authorized_active_project(db, project_id, principal)
 
     env = (req.environment if req and req.environment else project.environment) or "production"
     crit = (req.criticality if req and req.criticality else project.criticality) or "medium"
@@ -155,8 +156,8 @@ def create_policy(
     principal: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    """Create a manual policy for an authorized project."""
-    project = get_authorized_project(db, project_id, principal)
+    """Create a manual policy for an authorized active project."""
+    project = get_authorized_active_project(db, project_id, principal)
     cleaned_rules = _validate_policy_rules(req.rules)
     policy = repo.create_policy(db, project_id, req.name.strip(), req.environment.strip().lower(), cleaned_rules)
 
@@ -187,8 +188,8 @@ def delete_policy(
     principal: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    """Delete a policy belonging strictly to the authorized project."""
-    project = get_authorized_project(db, project_id, principal)
+    """Delete a policy belonging strictly to the authorized active project."""
+    project = get_authorized_active_project(db, project_id, principal)
     success = repo.delete_policy(db, policy_id, project_id=project_id)
     if not success:
         raise HTTPException(status_code=404, detail={"code": "POLICY_NOT_FOUND", "message": "Policy not found"})

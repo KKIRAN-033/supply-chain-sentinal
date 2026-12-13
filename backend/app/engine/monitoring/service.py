@@ -28,6 +28,8 @@ class MonitoringService:
         project = repo.get_project(db, project_id)
         if not project:
             raise ValueError(f"Project {project_id} not found")
+        if getattr(project, "archived_at", None) is not None:
+            raise ValueError(f"Project {project_id} is archived")
 
         scans = repo.list_scans(db, project_id)
         if not scans:
@@ -82,6 +84,8 @@ class MonitoringService:
         project = repo.get_project(db, project_id)
         if not project:
             raise ValueError(f"Project {project_id} not found")
+        if getattr(project, "archived_at", None) is not None:
+            raise ValueError(f"Project {project_id} is archived")
 
         scan = repo.create_scan(
             db,

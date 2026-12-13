@@ -327,6 +327,25 @@ def get_authorized_project(db: Session, project_id: str, principal: dict):
     return project
 
 
+def assert_project_active(project) -> None:
+    """Reject mutations and new scans on archived projects."""
+    if getattr(project, "archived_at", None) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "PROJECT_ARCHIVED",
+                "message": "Project is archived. Restore the project before modifying it or starting new scans.",
+            },
+        )
+
+
+def get_authorized_active_project(db: Session, project_id: str, principal: dict):
+    """Fetch a project, enforce organization ownership, and verify it is active (not archived)."""
+    project = get_authorized_project(db, project_id, principal)
+    assert_project_active(project)
+    return project
+
+
 def get_authorized_scan(db: Session, scan_id: str, principal: dict):
     """Fetch a scan and enforce organization ownership via its parent project."""
     from app.db import repositories as repo

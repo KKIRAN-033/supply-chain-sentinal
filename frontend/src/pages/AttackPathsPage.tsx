@@ -6,6 +6,7 @@ export default function AttackPathsPage() {
   const [projects, setProjects] = useState<any[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
   const [attackPaths, setAttackPaths] = useState<any[]>([]);
+  const [pathNotice, setPathNotice] = useState<string | null>(null);
   const [findings, setFindings] = useState<any[]>([]);
   const [selectedFinding, setSelectedFinding] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
@@ -56,8 +57,14 @@ export default function AttackPathsPage() {
           const completed = prj.scans.find((s: any) => s.status === 'COMPLETED') || prj.scans[0];
           const scanId = completed.id;
           api.getAttackPaths(scanId)
-            .then(res => setAttackPaths(res.paths || []))
-            .catch(() => setAttackPaths([]));
+            .then(res => {
+              setAttackPaths(res.paths || []);
+              setPathNotice(res.message || null);
+            })
+            .catch(() => {
+              setAttackPaths([]);
+              setPathNotice(null);
+            });
 
           api.getScanFindings(scanId)
             .then(setFindings)
@@ -121,7 +128,7 @@ export default function AttackPathsPage() {
           <span className="text-4xl block">🛡️</span>
           <p className="font-semibold text-white">No Transitive Attack Chains Identified</p>
           <p className="text-xs text-gray-500 max-w-md mx-auto">
-            All installed libraries are either direct dependencies or contain zero known reachable vulnerabilities.
+            {pathNotice || 'No reachable vulnerability chains were identified in the available dependency graph.'}
           </p>
         </div>
       ) : (

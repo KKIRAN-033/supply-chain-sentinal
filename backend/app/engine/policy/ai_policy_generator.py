@@ -5,9 +5,9 @@ for a project based on its environment, criticality, tech stack,
 and risk profile.
 """
 import logging
-import httpx
 from typing import Optional, Dict, Any, List
 from app.core.config import settings
+from app.engine.ai.providers import NVIDIANIMProvider
 
 logger = logging.getLogger(__name__)
 
@@ -125,38 +125,23 @@ def generate_ai_policy_for_project(
 
     ai_rationale = "\n\n".join(rationale_paragraphs)
 
-    # 5. Optional LLM Enrichment (if enabled and key present)
+    # 5. Optional LLM Enrichment via NVIDIA NIM (if configured)
     ai_model = "Supply-Chain Sentinel AI Synthesizer"
-    if settings.ENABLE_LLM and settings.DEEPSEEK_API_KEY:
-        try:
-            prompt = (
-                f"You are a principal application security architect. Write a 3-sentence executive security policy rationale "
-                f"for project '{project_name}' (Criticality: {crit}, Environment: {env}, Ecosystems: {ecosystems}). "
-                f"Explain why blocking critical CVEs and enforcing lockfile integrity is non-negotiable for this tier."
-            )
-            with httpx.Client(timeout=4.0) as client:
-                resp = client.post(
-                    settings.DEEPSEEK_API_URL,
-                    headers={
-                        "Authorization": f"Bearer {settings.DEEPSEEK_API_KEY}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": settings.DEEPSEEK_MODEL,
-                        "messages": [
-                            {"role": "system", "content": "You are a concise security architect."},
-                            {"role": "user", "content": prompt}
-                        ],
-                        "stream": False,
-                    }
-                )
-                if resp.status_code == 200:
-                    llm_text = resp.json()["choices"][0]["message"]["content"].strip()
-                    if llm_text:
-                        ai_rationale += f"\n\n**AI Security Architect Note**: {llm_text}"
-                        ai_model = f"DeepSeek {settings.DEEPSEEK_MODEL}"
-        except Exception as e:
-            logger.warning(f"LLM enrichment skipped: {e}")
+    provider = NVIDIANIMProvider()
+    if (settings.ENABLE_LLM or provider.is_available()) and provider.is_available():
+        prompt = (
+            f"You are a principal application security architect. Write a 3-sentence executive security policy rationale "
+            f"for project '{project_name}' (Criticality: {crit}, Environment: {env}, Ecosystems: {ecosystems}). "
+            f"Explain why blocking critical CVEs and enforcing lockfile integrity is non-negotiable for this tier."
+        )
+        llm_text = provider.generate(
+            prompt=prompt,
+            system_prompt="You are a concise security architect.",
+            expect_json=False,
+        )
+        if llm_text:
+            ai_rationale += f"\n\n**AI Security Architect Note**: {llm_text}"
+            ai_model = provider.name
 
     # Assemble complete policy dictionary
     policy_name = f"AI Tailored Security Policy — {project_name}"
