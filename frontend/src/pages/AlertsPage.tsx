@@ -49,22 +49,19 @@ export default function AlertsPage() {
   useEffect(() => {
     if (!selectedProjectId) return;
     setLoading(true);
-    api.getProject(selectedProjectId)
-      .then(prj => {
-        if (prj.scans && prj.scans.length > 0) {
-          const completed = prj.scans.find((s: any) => s.status === 'COMPLETED') || prj.scans[0];
-          api.getScanFindings(completed.id)
-            .then(setFindings)
-            .catch(() => setFindings([]));
+    api.listAlerts(selectedProjectId)
+      .then(persisted => {
+        if (Array.isArray(persisted) && persisted.length > 0) {
+          setFindings(persisted.map((a: any) => ({ ...a, _isPersistentAlert: true })));
         } else {
           setFindings([]);
         }
       })
-      .catch(console.error)
+      .catch(() => setFindings([]))
       .finally(() => setLoading(false));
   }, [selectedProjectId]);
 
-  const alertItems = findings.filter(f => f.severity in { CRITICAL: 1, HIGH: 1, MEDIUM: 1, MODERATE: 1 });
+  const alertItems = findings;
 
   return (
     <div className="p-6 space-y-6 max-w-7xl mx-auto">
@@ -96,10 +93,10 @@ export default function AlertsPage() {
         </div>
       ) : alertItems.length === 0 ? (
         <div className="card text-center py-16 text-gray-400 space-y-2">
-          <span className="text-4xl block">🟢</span>
-          <p className="font-semibold text-white">No Critical or High Alerts</p>
+          <span className="text-4xl block">ℹ️</span>
+          <p className="font-semibold text-white">No Persistent Advisory Alerts</p>
           <p className="text-xs text-gray-500">
-            All dependencies are compliant with currently evaluated security thresholds.
+            No post-sync advisory matches have generated persistent alerts for this project yet.
           </p>
         </div>
       ) : (
@@ -122,7 +119,7 @@ export default function AlertsPage() {
                     {f.title}
                   </h3>
                   <p className="text-xs text-gray-400 font-mono">
-                    Package: {f.component_name} · Score Impact: +{f.score} pts · {f.cve_id || f.category}
+                    Package: {f.component_name || f.component_purl} · Status: {f.status || 'OPEN'} · Notify: {f.notification_status || 'N/A'} · {f.cve_id || f.category || f.advisory_id}
                   </p>
                 </div>
               </div>

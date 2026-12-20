@@ -522,6 +522,27 @@ def test_production_config_validation_fails_closed():
             TRUSTED_HOSTS=["*"],
         ).validate_production_security()
 
+    # Disabling rate limiting or setting zero/negative rate limits rejected in production
+    with pytest.raises(RuntimeError, match="ENABLE_RATE_LIMITING"):
+        Settings(
+            ENVIRONMENT="production",
+            SECRET_KEY="a" * 48,
+            DATABASE_URL=valid_pg,
+            CORS_ORIGINS=["https://sentinel.example.com"],
+            TRUSTED_HOSTS=["sentinel.example.com"],
+            ENABLE_RATE_LIMITING=False,
+        ).validate_production_security()
+
+    with pytest.raises(RuntimeError, match="RATE_LIMIT_PER_MINUTE"):
+        Settings(
+            ENVIRONMENT="production",
+            SECRET_KEY="a" * 48,
+            DATABASE_URL=valid_pg,
+            CORS_ORIGINS=["https://sentinel.example.com"],
+            TRUSTED_HOSTS=["sentinel.example.com"],
+            RATE_LIMIT_PER_MINUTE=0,
+        ).validate_production_security()
+
     # Valid production settings pass (with tightly scoped preview regex)
     Settings(
         ENVIRONMENT="production",
@@ -701,9 +722,41 @@ def test_webhook_hmac_fail_closed_and_valid_delivery(client, monkeypatch, admin_
             json={"name": "webhook-demo", "repo_url": "https://github.com/acme/demo"},
             headers=admin_headers,
         ).json()
-        monkeypatch.setattr("app.api.v1.webhooks._fetch_manifests_for_repo_url", lambda url: [])
-
         sig = "sha256=" + hmac.new(settings.WEBHOOK_SECRET.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+        # Empty / missing manifest list must reject cleanly (422) rather than synthesizing empty package.json
+        def _mock_empty_discover(url, ref=None, raise_on_error=False):
+            assert ref == "deadbeef1234"
+            assert raise_on_error is True
+            return []
+
+        monkeypatch.setattr("app.api.v1.webhooks._fetch_manifests_for_repo_url", _mock_empty_discover)
+        res_empty = client.post(
+            "/api/v1/webhooks/github",
+            content=body,
+            headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"},
+        )
+        assert res_empty.status_code == 422
+        assert res_empty.json()["detail"]["code"] == "NO_SUPPORTED_MANIFEST"
+
+        # Valid fetched manifest with valid HMAC queues durable scan (202)
+        def _mock_valid_discover(url, ref=None, raise_on_error=False):
+            assert ref == "deadbeef1234"
+            assert raise_on_error is True
+            return [{"name": "package.json", "path": "package.json", "format": "package_json", "download_url": ""}]
+
+        def _mock_valid_content(url, path, ref=None, raise_on_error=False):
+            assert ref == "deadbeef1234"
+            assert raise_on_error is True
+            return {
+                "path": path,
+                "format": "package_json",
+                "ref": ref,
+                "content": json.dumps({"name": "demo", "version": "1.0.0", "dependencies": {"express": "4.19.2"}}),
+            }
+
+        monkeypatch.setattr("app.api.v1.webhooks._fetch_manifests_for_repo_url", _mock_valid_discover)
+        monkeypatch.setattr("app.api.v1.webhooks._fetch_manifest_content_for_repo_url", _mock_valid_content)
         res_ok = client.post(
             "/api/v1/webhooks/github",
             content=body,
@@ -711,6 +764,7 @@ def test_webhook_hmac_fail_closed_and_valid_delivery(client, monkeypatch, admin_
         )
         assert res_ok.status_code == 202
         assert res_ok.json()["status"] == "ACCEPTED"
+        assert res_ok.json()["manifest_path"] == "package.json"
     finally:
         settings.WEBHOOK_SECRET = orig_secret
 

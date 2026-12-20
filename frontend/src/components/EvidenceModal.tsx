@@ -1,4 +1,5 @@
 import React from 'react';
+import { isSafeExternalUrl } from '../api/client';
 
 interface EvidenceModalProps {
   finding: any | null;
@@ -173,15 +174,21 @@ export default function EvidenceModal({ finding, onClose }: EvidenceModalProps) 
                   <span className="text-gray-400 block mb-1">Advisory References:</span>
                   <div className="space-y-1">
                     {evidence.references.slice(0, 3).map((ref: string, idx: number) => (
-                      <a 
-                        key={idx} 
-                        href={ref} 
-                        target="_blank" 
-                        rel="noreferrer" 
-                        className="text-sentinel-accent hover:underline block truncate"
-                      >
-                        🔗 {ref}
-                      </a>
+                      isSafeExternalUrl(ref) ? (
+                        <a
+                          key={idx}
+                          href={ref.trim()}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-sentinel-accent hover:underline block truncate"
+                        >
+                          🔗 {ref}
+                        </a>
+                      ) : (
+                        <span key={idx} className="text-gray-500 block truncate">
+                          🔗 {String(ref)} (blocked unsafe URL)
+                        </span>
+                      )
                     ))}
                   </div>
                 </div>

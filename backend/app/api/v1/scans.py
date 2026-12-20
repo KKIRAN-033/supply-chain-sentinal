@@ -23,13 +23,25 @@ from app.core.security import (
 from app.db import repositories as repo
 from app.db.base import get_db
 from app.engine.ai.context import clean_fixed_versions, infer_component_ecosystem
+from app.engine.blast_radius import analyze_blast_radius
 from app.engine.comparator import compare_scans
+from app.engine.dependency_graph import DependencyGraph
 from app.engine.explainability.service import ExplainabilityService
 from app.engine.intelligence.sync_service import get_intelligence_freshness_report
 from app.engine.intelligence.versioning import is_target_version_safe
 from app.engine.scoring.risk_engine import calculate_risk
 from app.engine.worker import execute_scan_job, scan_worker
+from app.schemas.components import CanonicalComponent
 from app.schemas.scans import ScanCreateRequest
+
+_SEVERITY_RANK = {
+    "CRITICAL": 4,
+    "HIGH": 3,
+    "MEDIUM": 2,
+    "LOW": 1,
+    "UNKNOWN": 0,
+    "NONE": 0,
+}
 
 router = APIRouter(tags=["scans"])
 
@@ -283,8 +295,9 @@ def get_project_dependencies(
     vuln_map = {}
     for f in findings:
         purl = f.component_purl
-        if purl not in vuln_map or f.severity in ("CRITICAL", "HIGH"):
-            vuln_map[purl] = f.severity
+        sev = (f.severity or "UNKNOWN").upper()
+        if purl not in vuln_map or _SEVERITY_RANK.get(sev, 0) > _SEVERITY_RANK.get(vuln_map[purl], 0):
+            vuln_map[purl] = sev
 
     nodes = []
     for c in components:
@@ -371,9 +384,17 @@ def compare_scan_pair(
     principal: dict = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    """Compare scan with a specific base scan (both must belong to caller's organization)."""
-    get_authorized_scan(db, scan_id, principal)
-    get_authorized_scan(db, base_scan_id, principal)
+    """Compare scan with a specific base scan (both must belong to the same project and organization)."""
+    target_scan, _ = get_authorized_scan(db, scan_id, principal)
+    base_scan, _ = get_authorized_scan(db, base_scan_id, principal)
+    if base_scan.project_id != target_scan.project_id:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "CROSS_PROJECT_COMPARISON",
+                "message": "Cannot compare scans from different projects.",
+            },
+        )
     try:
         return compare_scans(db, base_scan_id, scan_id)
     except ValueError as e:
@@ -390,7 +411,15 @@ def get_scan_diff(
     """Compute fix verification diff against previous scan or specified base scan."""
     scan, _ = get_authorized_scan(db, scan_id, principal)
     if base_scan_id:
-        get_authorized_scan(db, base_scan_id, principal)
+        base_scan, _ = get_authorized_scan(db, base_scan_id, principal)
+        if base_scan.project_id != scan.project_id:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "CROSS_PROJECT_COMPARISON",
+                    "message": "Cannot diff scans from different projects.",
+                },
+            )
 
     if not base_scan_id:
         target_comps = repo.get_components(db, scan_id)
@@ -515,35 +544,144 @@ def simulate_remediation(
     principal: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
-    """Hypothetical What-If simulator: validates target versions against each finding's constraints without mutating scan state."""
+    """Hypothetical What-If simulator: preserves dominance floors, confidence, and blast radius without mutating DB."""
     scan, _ = get_authorized_scan(db, scan_id, principal)
+    if scan.status != ScanStatus.COMPLETED.value:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SCAN_NOT_COMPLETED",
+                "message": "What-If simulation requires a completed scan.",
+            },
+        )
 
     findings = repo.get_findings(db, scan_id)
     components = repo.get_components(db, scan_id)
+    deps = repo.get_dependencies(db, scan_id)
     comp_by_purl = {c.purl: c for c in components if c.purl}
     comp_by_name = {c.name.lower(): c for c in components if c.name}
     orig_score = scan.overall_score or 0.0
 
-    comp_findings = [
-        f
-        for f in findings
-        if f.component_purl == req.component_purl
-        or (f.component_name and f.component_name.lower() == req.component_purl.lower())
-    ]
+    # Prefer strict PURL match; fall back to name match ONLY when unique and not a PURL query
+    target_query = (req.component_purl or "").strip()
+    if target_query in comp_by_purl or target_query.startswith("pkg:"):
+        comp_findings = [f for f in findings if f.component_purl == target_query]
+    else:
+        matched_purls = {c.purl for c in components if c.name and c.name.lower() == target_query.lower()}
+        if len(matched_purls) > 1:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "AMBIGUOUS_COMPONENT",
+                    "message": "Multiple components share that name across ecosystems/versions; specify exact PURL.",
+                },
+            )
+        comp_findings = [
+            f
+            for f in findings
+            if f.component_purl in matched_purls
+            or (f.component_name and f.component_name.lower() == target_query.lower())
+        ]
 
     mitigated = []
     unmitigated_details = []
     remaining = []
     action_norm = (req.action or "").strip().lower()
+    target_purls = {f.component_purl for f in comp_findings if f.component_purl}
+    if target_query in comp_by_purl:
+        target_purls.add(target_query)
+
+    # Build persisted dependency graph for both removal orphan analysis and blast-radius recalculation
+    dep_graph = DependencyGraph()
+    children_by_parent: dict[str, list[str]] = {}
+    for d in deps:
+        children_by_parent.setdefault(d.parent_purl, []).append(d.child_purl)
+
+    canonical_components = [
+        CanonicalComponent(
+            component_id=c.purl,
+            name=c.name,
+            version=c.version or "",
+            ecosystem=c.ecosystem or "",
+            purl=c.purl,
+            scope=c.scope or "runtime",
+            is_direct=bool(c.is_direct),
+            is_pinned=c.is_pinned,
+            dependencies=children_by_parent.get(c.purl, []),
+        )
+        for c in components
+        if c.purl
+    ]
+    if canonical_components:
+        dep_graph.build_from_components(canonical_components)
 
     if action_norm == "remove":
-        mitigated = list(comp_findings)
-        remaining = [f for f in findings if f not in comp_findings]
+        # Remove target component(s) and any transitive descendants no longer reachable from remaining roots
+        remaining_comp_purls = {c.purl for c in components if c.purl and c.purl not in target_purls}
+        # Only prune transitive orphans when edge data exists and target is non-root
+        if deps and target_purls:
+            parents_of: dict[str, set[str]] = {}
+            for d in deps:
+                parents_of.setdefault(d.child_purl, set()).add(d.parent_purl)
+            roots = {
+                c.purl
+                for c in components
+                if c.purl in remaining_comp_purls and (c.scope == "root" or (c.is_direct and not parents_of.get(c.purl)))
+            }
+            if roots:
+                reachable = set(roots)
+                queue = list(roots)
+                while queue:
+                    curr = queue.pop(0)
+                    for child in children_by_parent.get(curr, []):
+                        if child in remaining_comp_purls and child not in reachable:
+                            reachable.add(child)
+                            queue.append(child)
+                effective_removed = {c.purl for c in components if c.purl} - reachable
+            else:
+                effective_removed = set(target_purls)
+        else:
+            effective_removed = set(target_purls)
+
+        for f in findings:
+            if f in comp_findings or f.component_purl in effective_removed:
+                mitigated.append(f)
+            else:
+                remaining.append(f)
+        # Exclude removed nodes when recomputing hypothetical blast radius
+        remaining_comp_list = [c for c in canonical_components if c.purl not in effective_removed]
+        sim_graph = DependencyGraph()
+        if remaining_comp_list:
+            pruned_comps = [
+                c.model_copy(update={"dependencies": [ch for ch in c.dependencies if ch not in effective_removed]})
+                for c in remaining_comp_list
+            ]
+            sim_graph.build_from_components(pruned_comps)
+        else:
+            sim_graph = dep_graph
     elif action_norm in ("upgrade", "replace"):
+        sim_graph = dep_graph
         target_ver = (req.target_version or "").strip() if req.target_version else None
         for f in findings:
             if f not in comp_findings:
                 remaining.append(f)
+                continue
+
+            if action_norm == "replace":
+                # Do not validate replacement package against the OLD component's CVE ranges
+                reason = (
+                    "Replacement requires re-scanning the new package manifest; "
+                    "cannot verify the replacement package against the removed component's advisories."
+                )
+                remaining.append(f)
+                unmitigated_details.append(
+                    {
+                        "finding_id": f.id,
+                        "title": f.title,
+                        "cve_id": f.cve_id,
+                        "reason": reason,
+                    }
+                )
                 continue
 
             if not target_ver:
@@ -592,19 +730,34 @@ def simulate_remediation(
             },
         )
 
-    remaining_dicts = [
-        {
+    remaining_dicts = []
+    for f in remaining:
+        if getattr(f, "is_suppressed", False):
+            continue
+        ev = dict(f.evidence) if isinstance(f.evidence, dict) else {}
+        f_dict = {
             "category": f.category,
             "severity": f.severity,
             "score": f.score,
-            "evidence": f.evidence or {},
+            "confidence": f.confidence if f.confidence is not None else ev.get("confidence", 0.5),
+            "cve_id": f.cve_id or ev.get("cve_id"),
+            "is_kev": bool(ev.get("is_kev")),
+            "evidence": ev,
             "component_purl": f.component_purl,
             "component_name": f.component_name,
+            "title": f.title,
+            "is_suppressed": bool(getattr(f, "is_suppressed", False)),
         }
-        for f in remaining
-    ]
+        remaining_dicts.append(f_dict)
 
-    sim_result = calculate_risk(remaining_dicts, blast_radius=None)
+    # Recompute blast radius over the hypothetical dependency graph (ISS-07)
+    sim_blast_radius = analyze_blast_radius(remaining_dicts, sim_graph) if remaining_dicts else None
+    sim_provider_status = _derive_provider_status_from_provenance(scan.intelligence_provenance)
+    sim_result = calculate_risk(
+        remaining_dicts,
+        blast_radius=sim_blast_radius,
+        provider_status=sim_provider_status,
+    )
     proj_score = sim_result["risk_score"]
     delta = round(proj_score - orig_score, 1)
 
@@ -627,6 +780,9 @@ def simulate_remediation(
         "unmitigated_findings": unmitigated_details,
         "remaining_count": len(remaining),
         "projected_risk_level": sim_result["risk_level"],
+        "projected_confidence": sim_result["confidence"],
+        "projected_data_quality": sim_result["data_quality"],
+        "projected_blast_radius": sim_blast_radius,
         "projected_metrics": sim_result["metrics_breakdown"],
         "explanation": (
             f"Hypothetical {action_norm} on {req.component_purl}"
@@ -634,6 +790,38 @@ def simulate_remediation(
             + f" mitigates {len(mitigated)} finding(s) and leaves {len(unmitigated_details)} component finding(s) unresolved, "
             f"projecting risk score from {orig_score} to {proj_score} ({delta:+0.1f} pts)."
         ),
+    }
+
+
+def _derive_provider_status_from_provenance(intel_provenance: Optional[dict]) -> Optional[dict]:
+    """Derive calculate_risk() provider_status summary from persisted intelligence_provenance."""
+    if not isinstance(intel_provenance, dict):
+        return None
+    sources = intel_provenance.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        return None
+    failed_sources = [
+        name
+        for name, info in sources.items()
+        if isinstance(info, dict)
+        and (
+            str(info.get("status") or "").upper() in ("UNAVAILABLE", "DEGRADED", "ERROR")
+            or bool(info.get("last_error"))
+        )
+    ]
+    live_osv_err = bool(intel_provenance.get("live_osv_error"))
+    incomplete = int(intel_provenance.get("incomplete_coverage_count") or 0) > 0
+    any_failed = bool(failed_sources or live_osv_err or incomplete)
+    all_succeeded = not any_failed and all(
+        isinstance(info, dict) and str(info.get("status") or "").upper() in ("FRESH", "OK", "SYNCED")
+        for info in sources.values()
+    )
+    return {
+        "any_failed": any_failed,
+        "all_succeeded": all_succeeded,
+        "failed_sources": failed_sources,
+        "live_osv_error": live_osv_err,
+        "incomplete_coverage": incomplete,
     }
 
 
@@ -677,7 +865,8 @@ def get_attack_paths(
         G.add_node(c.purl, name=c.name, version=c.version, is_direct=c.is_direct, scope=c.scope)
 
     for d in dependencies:
-        G.add_edge(d.parent_purl, d.child_purl)
+        if d.parent_purl in comp_map and d.child_purl in comp_map:
+            G.add_edge(d.parent_purl, d.child_purl)
 
     roots = [
         c.purl
@@ -695,25 +884,18 @@ def get_attack_paths(
         if target not in G:
             continue
 
+        best_chain = None
         for root in roots:
             if root == target:
                 c = comp_map.get(target)
-                paths.append(
+                best_chain = [
                     {
-                        "id": f"path_{path_id}",
-                        "target_component": c.name if c else target,
-                        "target_purl": target,
-                        "severity": f.severity,
-                        "cve_id": f.cve_id or f.title,
-                        "title": f.title,
-                        "score": f.score,
-                        "length": 1,
-                        "chain": [
-                            {"purl": target, "name": c.name if c else target, "version": c.version if c else "", "is_direct": True}
-                        ],
+                        "purl": target,
+                        "name": c.name if c else target,
+                        "version": c.version if c else "",
+                        "is_direct": bool(c.is_direct) if c else False,
                     }
-                )
-                path_id += 1
+                ]
                 break
             elif nx.has_path(G, root, target):
                 p_nodes = nx.shortest_path(G, root, target)
@@ -725,31 +907,34 @@ def get_attack_paths(
                             "purl": node,
                             "name": c.name if c else node,
                             "version": c.version if c else "",
-                            "is_direct": c.is_direct if c else False,
+                            "is_direct": bool(c.is_direct) if c else False,
                         }
                     )
-                paths.append(
-                    {
-                        "id": f"path_{path_id}",
-                        "target_component": comp_map[target].name if target in comp_map else target,
-                        "target_purl": target,
-                        "severity": f.severity,
-                        "cve_id": f.cve_id or f.title,
-                        "title": f.title,
-                        "score": f.score,
-                        "length": len(chain),
-                        "chain": chain,
-                    }
-                )
-                path_id += 1
-                break
+                if best_chain is None or len(chain) < len(best_chain):
+                    best_chain = chain
+
+        if best_chain:
+            paths.append(
+                {
+                    "id": f"path_{path_id}",
+                    "target_component": comp_map[target].name if target in comp_map else target,
+                    "target_purl": target,
+                    "severity": f.severity,
+                    "cve_id": f.cve_id or f.title,
+                    "title": f.title,
+                    "score": f.score,
+                    "length": len(best_chain),
+                    "chain": best_chain,
+                }
+            )
+            path_id += 1
 
     paths.sort(key=lambda p: p["score"], reverse=True)
     return {
         "paths": paths,
         "total_paths": len(paths),
         "edge_count": len(dependencies),
-        "relationship_evidence": "AVAILABLE",
+        "relationship_evidence": "AVAILABLE" if paths else "UNAVAILABLE",
     }
 
 

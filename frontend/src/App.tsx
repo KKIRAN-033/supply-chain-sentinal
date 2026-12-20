@@ -288,7 +288,7 @@ function AppLayout() {
             </button>
             <div className="hidden sm:block">
               <span className="text-[10px] uppercase tracking-wider text-gray-500 font-bold block">Organization</span>
-              <span className="text-xs font-bold text-gray-200">Default Organization (Active)</span>
+              <span className="text-xs font-bold text-gray-200">{currentUser?.organization || 'Organization'}</span>
             </div>
           </div>
 
@@ -349,7 +349,6 @@ function AppLayout() {
               title="View Security Alerts"
             >
               🔔
-              <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-red-500"></span>
             </button>
 
             {/* User Profile & Logout */}
@@ -359,7 +358,13 @@ function AppLayout() {
               </div>
               <div className="hidden lg:block text-left">
                 <span className="text-xs font-bold text-white block leading-tight">{currentUser?.name || 'Security Lead'}</span>
-                <span className="text-[10px] text-gray-500 block leading-tight">{currentUser?.role === 'admin' ? 'Security Admin' : 'Security Analyst'}</span>
+              <span className="text-[10px] text-gray-500 block leading-tight">
+                {currentUser?.role === 'admin'
+                  ? 'Security Admin'
+                  : currentUser?.role === 'viewer'
+                  ? 'Read-Only Viewer'
+                  : 'Security Analyst'}
+              </span>
               </div>
               <button
                 onClick={handleLogout}

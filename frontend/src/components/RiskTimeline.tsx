@@ -1,15 +1,8 @@
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Area, AreaChart } from 'recharts';
+import { XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Area, AreaChart } from 'recharts';
 import type { RiskHistoryEntry } from '../types';
 
 interface RiskTimelineProps {
   history: RiskHistoryEntry[];
-}
-
-function getRiskColor(level: string): string {
-  const map: Record<string, string> = {
-    LOW: '#22c55e', MEDIUM: '#eab308', HIGH: '#f97316', CRITICAL: '#ef4444',
-  };
-  return map[level] || '#6b7280';
 }
 
 export default function RiskTimeline({ history }: RiskTimelineProps) {

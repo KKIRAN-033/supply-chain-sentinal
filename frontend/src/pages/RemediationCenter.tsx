@@ -141,8 +141,8 @@ export default function RemediationCenter() {
               <tbody className="divide-y divide-sentinel-border/40 text-gray-300">
                 {actionableFindings.map((f, i) => {
                   const rem = f.remediation || {};
-                  const fixed = f.evidence?.fixed_versions || [];
-                  const targetVer = rem.target_version || (fixed.length > 0 ? fixed[0] : null);
+                  // Respect backend null target_version (do not override conflicts/blocks with fixed[0] — ISS-51)
+                  const targetVer = rem.target_version ?? null;
                   return (
                     <tr key={i} className="hover:bg-sentinel-card/40 transition-colors">
                       <td className="py-3 px-4">

@@ -344,7 +344,8 @@ def sync_source(
                     db.query(Component.ecosystem, Component.name, Component.version)
                     .filter(Component.scope != "root")
                     .distinct()
-                    .limit(500)
+                    .order_by(Component.ecosystem.asc(), Component.name.asc(), Component.version.asc())
+                    .limit(2500)
                     .all()
                 )
                 comp_list = [
@@ -397,11 +398,15 @@ def sync_source(
             cve_rows = (
                 db.query(VulnerabilityAdvisory.cve_id)
                 .filter(VulnerabilityAdvisory.cve_id.isnot(None))
-                .distinct()
-                .limit(min(50, max(10, int(getattr(settings, "TARGETED_REFRESH_MAX_ITEMS", 15) or 15) * 2)))
+                .order_by(VulnerabilityAdvisory.last_validated_at.asc().nullsfirst())
+                .limit(min(200, max(20, int(getattr(settings, "TARGETED_REFRESH_MAX_ITEMS", 15) or 15) * 4)))
                 .all()
             )
-            target_cves = sorted({str(r[0]).strip().upper() for r in cve_rows if r and r[0] and str(r[0]).strip().upper().startswith("CVE-")})
+            target_cves = list(dict.fromkeys(
+                str(r[0]).strip().upper()
+                for r in cve_rows
+                if r and r[0] and str(r[0]).strip().upper().startswith("CVE-")
+            ))[:min(50, max(10, int(getattr(settings, "TARGETED_REFRESH_MAX_ITEMS", 15) or 15) * 2))]
             records, status_by_cve, errors_by_cve = CVECNAProvider().query_by_ids(
                 target_cves,
                 timeout_budget=max(5.0, float(settings.CVE_CNA_TIMEOUT_SECONDS)),
@@ -472,6 +477,33 @@ def sync_source(
         upsert_stats = repo.upsert_normalized_advisories(db, records)
         fetched_n = upsert_stats["fetched"]
         upserted_n = upsert_stats["upserted"]
+
+        # Automatically match newly synced advisories against historical project scans (ISS-05 / ISS-19 / ISS-32)
+        if upserted_n > 0:
+            try:
+                from app.engine.monitoring.service import MonitoringService
+
+                adv_ids = list({r.source_advisory_id for r in records if getattr(r, "source_advisory_id", None)})
+                newly_synced = (
+                    db.query(VulnerabilityAdvisory)
+                    .filter(
+                        VulnerabilityAdvisory.source == src,
+                        VulnerabilityAdvisory.source_advisory_id.in_(adv_ids),
+                        VulnerabilityAdvisory.advisory_status == "ACTIVE",
+                    )
+                    .all()
+                    if adv_ids
+                    else []
+                )
+                if newly_synced:
+                    match_stats = MonitoringService.match_advisories_against_projects(
+                        db,
+                        newly_synced,
+                        dispatch_notifications=(settings.ENVIRONMENT or "").lower() not in ("test", "testing"),
+                    )
+                    meta["historical_alerts"] = match_stats
+            except Exception as match_exc:
+                logger.warning("Non-fatal historical advisory matching error (%s)", type(match_exc).__name__)
 
         if err_msg:
             # Partial/degraded success: keep fetched advisories AND mark source DEGRADED

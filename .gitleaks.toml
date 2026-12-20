@@ -1,0 +1,33 @@
+# Gitleaks secret-scanning configuration for Supply-Chain Sentinel.
+# Extends Gitleaks built-in rules and enforces condition = "AND" on allowlists
+# so ONLY exact documented placeholders/synthetic mocks in explicit files are permitted.
+
+title = "Supply-Chain Sentinel Secret Scan Policy"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Explicit template placeholder values inside .env.example files only"
+condition = "AND"
+paths = [
+  '''^\.?env\.example$''',
+  '''^backend/\.env\.example$''',
+]
+regexTarget = "match"
+regexes = [
+  '''YOUR_NVIDIA_API_KEY''',
+]
+
+[[allowlists]]
+description = "Explicit synthetic test mock strings inside backend/tests only"
+condition = "AND"
+paths = [
+  '''^backend/tests/.*\.py$''',
+]
+regexTarget = "match"
+regexes = [
+  '''postgresql://sentinel:(password|strongpass|SuperSecretDbPw!)@(localhost|db\.internal):5432/sentinel(_test)?''',
+  '''nvapi-(unit-test-token|test-secret-123456|invalid-secret-do-not-leak|retry-key|malformed-test|eco-test|sanitize-test|blast-test|aux-test|endpoint-e2e-test|telemetry-secret-999|secret-must-not-leak-status|vercheck-test|lod-agg-test|conflict-test|top-secret-must-redact|should-not-be-called)''',
+  '''ghp_(scs_authoritative_123|central_settings_private_token_111|stale_raw_env_must_not_be_used|stale_gh_env_must_not_be_used|raw_env_should_not_bypass_settings|invalid_secret_value_must_not_leak_777|ghsa_secret_token_456|secret_unit_test_token|ultra_secret_webhook_token_987654|settings_token_consistent_123|secret_should_not_be_exposed_999)''',
+]

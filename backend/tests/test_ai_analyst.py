@@ -650,7 +650,8 @@ def test_explainability_and_policy_use_nvidia_nim_with_fallback(monkeypatch):
             "findings": [{"severity": "CRITICAL", "component_name": "lodash", "remediation": {"action": "upgrade"}}],
             "metrics_breakdown": {"vulnerability": 82.0},
             "policy_decision": "BLOCK",
-        }
+        },
+        allow_llm=True,
     )
     assert exp["llm_status"] == "online"
     assert exp["llm_summary"] == "Critical CVEs require immediate patching."

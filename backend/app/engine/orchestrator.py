@@ -82,8 +82,9 @@ def run_scan(
 
         provenance = extract_provenance(raw_content, fmt)
         existing_prov = scan.provenance if isinstance(scan.provenance, dict) else {}
-        if existing_prov.get("manifest_path"):
-            provenance["manifest_path"] = existing_prov["manifest_path"]
+        for prov_key in ("manifest_path", "commit_sha", "repository"):
+            if existing_prov.get(prov_key):
+                provenance[prov_key] = existing_prov[prov_key]
         _ensure_not_aborted(should_abort, scan_id, "NORMALIZING")
         repo.update_scan(
             db, scan_id,
@@ -156,19 +157,41 @@ def run_scan(
         # ── STAGE 10: Risk Scoring ──
         _ensure_not_aborted(should_abort, scan_id, "SCORING")
         _update_status(db, scan_id, ScanStatus.SCORING, lease=lease)
-        risk_result = calculate_risk(contextual_findings, blast_radius)
+        provider_status = _derive_provider_status(intel_provenance)
+        risk_result = calculate_risk(contextual_findings, blast_radius, provider_status=provider_status)
 
         # ── STAGE 11: Policy ──
         _ensure_not_aborted(should_abort, scan_id, "APPLYING_POLICY")
         _update_status(db, scan_id, ScanStatus.APPLYING_POLICY, lease=lease)
         policies = repo.get_policies(db, scan.project_id)
-        custom_rules = policies[0].rules if policies else None
-        policy_result = evaluate_policy(
-            risk_result["risk_level"],
-            risk_result["risk_score"],
-            environment,
-            custom_rules,
-        )
+        active_env_policies = [
+            p
+            for p in (policies or [])
+            if getattr(p, "is_active", True)
+            and (not getattr(p, "environment", None) or p.environment.lower() == environment.lower())
+        ]
+        decision_rank = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
+        if active_env_policies:
+            evaluated = [
+                evaluate_policy(
+                    risk_result["risk_level"],
+                    risk_result["risk_score"],
+                    environment,
+                    p.rules,
+                )
+                for p in active_env_policies
+            ]
+            policy_result = max(
+                evaluated,
+                key=lambda r: decision_rank.get(str(r.get("decision") or "ALLOW").upper(), 0),
+            )
+        else:
+            policy_result = evaluate_policy(
+                risk_result["risk_level"],
+                risk_result["risk_score"],
+                environment,
+                None,
+            )
 
         # ── STAGE 12: Persist Results ──
         _ensure_not_aborted(should_abort, scan_id, "PERSIST")
@@ -207,15 +230,18 @@ def run_scan(
             lease=lease,
         )
 
-        # Audit log
+        # Audit log (scoped strictly to owning organization & initiating user — ISS-25)
         repo.save_audit_event(
             db, "scan_completed", "scan", scan_id,
             {
+                "project_id": scan.project_id,
                 "risk_score": risk_result["risk_score"],
                 "risk_level": risk_result["risk_level"],
                 "findings_count": len(contextual_findings),
                 "policy_decision": policy_result["decision"],
             },
+            org_id=project.organization_id if project else None,
+            user_id=getattr(scan, "created_by", None),
             lease=lease,
         )
 
@@ -231,13 +257,46 @@ def run_scan(
         logger.warning(f"Scan {scan_id} halted: stale lease rejected at transaction boundary")
         raise
     except Exception as e:
-        logger.error(f"Scan {scan_id} failed: {e}\n{traceback.format_exc()}")
+        logger.error("Scan %s failed (%s)", scan_id, type(e).__name__, exc_info=True)
+        safe_msg = f"Scan execution failed ({type(e).__name__})."
         try:
-            _fail_scan(db, scan_id, "SCAN_ERROR", str(e), lease=lease)
+            _fail_scan(db, scan_id, "SCAN_ERROR", safe_msg, lease=lease)
         except repo.StaleLeaseError:
             db.rollback()
             logger.warning(f"Scan {scan_id} error persistence aborted: stale lease")
             raise
+
+
+def _derive_provider_status(intel_provenance: Optional[dict]) -> Optional[dict]:
+    """Derive provider health status for risk engine from scan intelligence provenance (ISS-03 / ISS-30)."""
+    if not isinstance(intel_provenance, dict):
+        return None
+    sources = intel_provenance.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        return None
+    failed_sources = [
+        name
+        for name, info in sources.items()
+        if isinstance(info, dict)
+        and (
+            str(info.get("status") or "").upper() in ("UNAVAILABLE", "DEGRADED", "ERROR")
+            or bool(info.get("last_error"))
+        )
+    ]
+    live_osv_err = bool(intel_provenance.get("live_osv_error"))
+    incomplete = int(intel_provenance.get("incomplete_coverage_count") or 0) > 0
+    any_failed = bool(failed_sources or live_osv_err or incomplete)
+    all_succeeded = not any_failed and all(
+        isinstance(info, dict) and str(info.get("status") or "").upper() in ("FRESH", "OK", "SYNCED")
+        for info in sources.values()
+    )
+    return {
+        "any_failed": any_failed,
+        "all_succeeded": all_succeeded,
+        "failed_sources": failed_sources,
+        "live_osv_error": live_osv_err,
+        "incomplete_coverage": incomplete,
+    }
 
 
 def _update_status(db: Session, scan_id: str, status: ScanStatus, lease: Optional[repo.ScanLease] = None):
@@ -263,12 +322,17 @@ def _fail_scan(
         error_message=message,
         completed_at=utc_now(),
     )
+    scan_obj = repo.get_scan(db, scan_id)
+    proj_obj = repo.get_project(db, scan_obj.project_id) if scan_obj else None
     repo.save_audit_event(
         db, "scan_failed", "scan", scan_id,
         {
+            "project_id": scan_obj.project_id if scan_obj else None,
             "error_code": error_code,
             "error_message": message,
         },
+        org_id=proj_obj.organization_id if proj_obj else None,
+        user_id=getattr(scan_obj, "created_by", None) if scan_obj else None,
         lease=lease,
     )
     logger.error(f"Scan {scan_id} FAILED: [{error_code}] {message}")

@@ -14,7 +14,9 @@ ZERO hardcoding. Real structural relationships only.
 import json
 import re
 import logging
+import tomllib
 from typing import Optional, Dict, Any, List, Tuple
+from urllib.parse import quote
 
 from app.core.constants import InputFormat
 from app.schemas.components import CanonicalComponent
@@ -35,15 +37,21 @@ def detect_format(raw_content: str, hint: str = "auto") -> InputFormat:
 
     # 1. Check for poetry.lock (TOML format with [[package]])
     if "[[package]]" in content and ("name =" in content or "version =" in content):
-        return InputFormat.POETRY_LOCK
+        try:
+            parsed_toml = tomllib.loads(content)
+            if isinstance(parsed_toml.get("package"), list) and any(
+                isinstance(p, dict) and p.get("name") for p in parsed_toml["package"]
+            ):
+                return InputFormat.POETRY_LOCK
+        except tomllib.TOMLDecodeError:
+            return InputFormat.UNKNOWN
 
     # 2. Check for JSON content
     if content.startswith("{") or (content.startswith("[") and not content.startswith("[[")):
         try:
             data = json.loads(content)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return InputFormat.MALFORMED_JSON
-
 
         if isinstance(data, dict):
             # CycloneDX Detection
@@ -60,11 +68,14 @@ def detect_format(raw_content: str, hint: str = "auto") -> InputFormat:
             if "lockfileVersion" in data:
                 return InputFormat.PACKAGE_LOCK_JSON
 
-            # package.json Detection
-            npm_dep_keys = {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"}
-            has_npm_deps = any(k in data for k in npm_dep_keys)
-            has_npm_meta = any(k in data for k in ("name", "version", "scripts", "main", "keywords", "author", "license", "private", "description"))
-            if has_npm_deps or has_npm_meta:
+            # package.json Detection — require dependency objects or explicit npm package indicators
+            npm_dep_keys = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+            has_npm_deps = any(isinstance(data.get(k), dict) for k in npm_dep_keys)
+            has_npm_manifest_shape = (
+                isinstance(data.get("scripts"), dict)
+                or (isinstance(data.get("name"), str) and isinstance(data.get("version"), str) and ("main" in data or "module" in data or "exports" in data or "private" in data or "license" in data or "engines" in data))
+            )
+            if has_npm_deps or has_npm_manifest_shape:
                 return InputFormat.PACKAGE_JSON
 
             # If a valid JSON hint was given, honor it
@@ -90,11 +101,15 @@ def detect_format(raw_content: str, hint: str = "auto") -> InputFormat:
     # 3. Check for requirements.txt (Python dependencies)
     lines = [l.strip() for l in content.split("\n") if l.strip()]
     if lines:
-        meaningful = [l for l in lines if not l.startswith(("#", "-r", "-i", "--"))]
-        req_pattern = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._\-\[\]]*(\s*([><=!~^@]=?\s*[\w\.\*\+\-\_\/\:]+(\s*,\s*[><=!~^]=?\s*[\w\.\*\+\-\_\/\:]+)*)?(\s*;.*)?)?$')
+        meaningful = [l for l in lines if not l.startswith(("#", "-r", "-c", "-i", "--"))]
+        req_with_spec = re.compile(
+            r'^[a-zA-Z0-9][a-zA-Z0-9._\-\[\]]*\s*(?:===|==|~=|!=|<=|>=|<|>|@)\s*[^\s;]+(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[^\s;]+)*(?:\s*;.*)?$'
+        )
+        req_bare = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._\-\[\]]*(?:\s*;.*)?$')
         if meaningful:
-            valid_req = sum(1 for l in meaningful if req_pattern.match(l))
-            if (valid_req / len(meaningful)) >= 0.4:
+            strong_matches = sum(1 for l in meaningful if req_with_spec.match(l.split(" #")[0].strip()))
+            all_valid = sum(1 for l in meaningful if req_with_spec.match(l.split(" #")[0].strip()) or req_bare.match(l.split(" #")[0].strip()))
+            if strong_matches >= 1 and (all_valid / len(meaningful)) >= 0.4:
                 return InputFormat.REQUIREMENTS_TXT
 
     # Check hint fallback
@@ -234,21 +249,31 @@ def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
         comp_by_ref[r_name] = root_comp
 
     # 2. Components list — default is_direct=False unless relationships explicitly establish directness
-    for comp in data.get("components", []):
+    raw_components = data.get("components", [])
+    if not isinstance(raw_components, list):
+        raw_components = []
+    name_to_comp: Dict[str, CanonicalComponent] = {}
+    for comp in raw_components:
+        if not isinstance(comp, dict):
+            continue
         name = comp.get("name", "")
         version = comp.get("version", "")
         purl = comp.get("purl", "")
         ecosystem = _infer_cyclonedx_ecosystem(comp, purl)
-        scope = comp.get("scope", "required")
+        scope = str(comp.get("scope", "required") or "required").lower()
+        if scope == "excluded":
+            continue
         scope_mapped = "development" if scope == "optional" else "runtime"
         bom_ref = comp.get("bom-ref") or purl or name
 
         licenses = []
-        for lic in comp.get("licenses", []):
-            if isinstance(lic, dict) and "license" in lic:
-                lid = lic["license"].get("id", lic["license"].get("name", ""))
-                if lid:
-                    licenses.append(lid)
+        raw_licenses = comp.get("licenses", [])
+        if isinstance(raw_licenses, list):
+            for lic in raw_licenses:
+                if isinstance(lic, dict) and isinstance(lic.get("license"), dict):
+                    lid = lic["license"].get("id", lic["license"].get("name", ""))
+                    if lid:
+                        licenses.append(lid)
 
         c = CanonicalComponent(
             component_id=bom_ref,
@@ -265,27 +290,32 @@ def _parse_cyclonedx(raw: str) -> list[CanonicalComponent]:
         comp_by_ref[bom_ref] = c
         if purl:
             comp_by_ref[purl] = c
-        comp_by_ref[name] = c
+        if name:
+            name_to_comp.setdefault(name, c)
 
     # 3. Explicit dependency relationships from "dependencies" array
     dep_entries = data.get("dependencies", [])
+    if not isinstance(dep_entries, list):
+        dep_entries = []
     all_child_refs = set()
     has_explicit_edges = False
     for dep_entry in dep_entries:
+        if not isinstance(dep_entry, dict):
+            continue
         parent_ref = dep_entry.get("ref", "")
         depends_on = dep_entry.get("dependsOn", [])
-        if parent_ref in comp_by_ref and depends_on:
-            parent_comp = comp_by_ref[parent_ref]
+        parent_comp = comp_by_ref.get(parent_ref) or name_to_comp.get(parent_ref)
+        if parent_comp and isinstance(depends_on, list) and depends_on:
             for child_ref in depends_on:
+                if not isinstance(child_ref, str) or not child_ref:
+                    continue
                 has_explicit_edges = True
                 all_child_refs.add(child_ref)
-                if child_ref in comp_by_ref:
-                    child_comp = comp_by_ref[child_ref]
+                child_comp = comp_by_ref.get(child_ref) or name_to_comp.get(child_ref)
+                if child_comp:
                     target_identifier = child_comp.purl or child_comp.name
                     if target_identifier not in parent_comp.dependencies:
                         parent_comp.dependencies.append(target_identifier)
-                else:
-                    parent_comp.dependencies.append(child_ref)
 
     if root_ref and root_ref in comp_by_ref and has_explicit_edges:
         root_deps = set(comp_by_ref[root_ref].dependencies)
@@ -308,19 +338,29 @@ def _parse_spdx(raw: str) -> list[CanonicalComponent]:
     data = json.loads(raw)
     components = []
     packages = data.get("packages", [])
+    if not isinstance(packages, list):
+        packages = []
     relationships = data.get("relationships", [])
+    if not isinstance(relationships, list):
+        relationships = []
 
     spdx_map: Dict[str, CanonicalComponent] = {}
+    name_map: Dict[str, CanonicalComponent] = {}
+    doc_direct_ids: set[str] = set()
 
     for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
         spdx_id = pkg.get("SPDXID", "")
         name = pkg.get("name", "")
         version = pkg.get("versionInfo", "")
         purl = ""
-        for ref in pkg.get("externalRefs", []):
-            if ref.get("referenceType") == "purl":
-                purl = ref.get("referenceLocator", "")
-                break
+        ext_refs = pkg.get("externalRefs", [])
+        if isinstance(ext_refs, list):
+            for ref in ext_refs:
+                if isinstance(ref, dict) and ref.get("referenceType") == "purl":
+                    purl = ref.get("referenceLocator", "")
+                    break
         ecosystem = _ecosystem_from_purl(purl) or "generic"
 
         licenses = []
@@ -342,13 +382,17 @@ def _parse_spdx(raw: str) -> list[CanonicalComponent]:
             dependencies=[],
         )
         components.append(c)
-        spdx_map[spdx_id] = c
+        if spdx_id:
+            spdx_map[spdx_id] = c
         if purl:
             spdx_map[purl] = c
-        spdx_map[name] = c
+        if name:
+            name_map.setdefault(name, c)
 
-    # Parse relationships: DEPENDS_ON, CONTAINS, DEPENDENCY_OF, DESCRIBES
+    doc_id = str(data.get("SPDXID") or "SPDXRef-DOCUMENT")
     for rel in relationships:
+        if not isinstance(rel, dict):
+            continue
         elem = rel.get("spdxElementId", "")
         rel_type = rel.get("relationshipType", "")
         related = rel.get("relatedSpdxElement", "")
@@ -356,25 +400,33 @@ def _parse_spdx(raw: str) -> list[CanonicalComponent]:
         parent_id = None
         child_id = None
 
-        if rel_type in ("DEPENDS_ON", "CONTAINS", "DESCRIBES"):
+        if rel_type in ("DEPENDS_ON", "DESCRIBES"):
             parent_id = elem
             child_id = related
-        elif rel_type in ("DEPENDENCY_OF", "CONTAINED_BY"):
+        elif rel_type == "DEPENDENCY_OF":
             parent_id = related
             child_id = elem
+        elif rel_type == "CONTAINS" and elem == doc_id:
+            parent_id = elem
+            child_id = related
 
-        if parent_id == "SPDXRef-DOCUMENT" and child_id in spdx_map:
-            spdx_map[child_id].is_direct = True
+        if parent_id == doc_id:
+            child_comp = spdx_map.get(child_id) or name_map.get(child_id)
+            if child_comp:
+                child_comp.is_direct = True
+                doc_direct_ids.add(child_comp.purl or child_comp.component_id)
+            continue
 
-        if parent_id and child_id and parent_id in spdx_map:
-            parent_comp = spdx_map[parent_id]
-            child_comp = spdx_map.get(child_id)
-            child_target = (child_comp.purl or child_comp.name) if child_comp else child_id
-            if child_target not in parent_comp.dependencies:
-                parent_comp.dependencies.append(child_target)
-            if child_comp and parent_comp.component_id != "SPDXRef-DOCUMENT":
-                # Child is depended on by another component -> transitive
-                child_comp.is_direct = False
+        if parent_id and child_id:
+            parent_comp = spdx_map.get(parent_id) or name_map.get(parent_id)
+            child_comp = spdx_map.get(child_id) or name_map.get(child_id)
+            if parent_comp and child_comp:
+                child_target = child_comp.purl or child_comp.name
+                if child_target not in parent_comp.dependencies:
+                    parent_comp.dependencies.append(child_target)
+                # Preserve is_direct if explicitly described by SPDXRef-DOCUMENT
+                if (child_comp.purl or child_comp.component_id) not in doc_direct_ids and rel_type in ("DEPENDS_ON", "DEPENDENCY_OF"):
+                    child_comp.is_direct = False
 
     return components
 
@@ -433,14 +485,13 @@ def _parse_package_json(raw: str) -> list[CanonicalComponent]:
     )
     components.insert(0, root_comp)
 
-    # Extract scripts for behavioral analysis
+    # Attach package.json scripts strictly to the ROOT component (ISS-28)
     scripts = data.get("scripts", {})
     if isinstance(scripts, dict):
         script_names_of_interest = ["preinstall", "postinstall", "install", "prepare", "prepublish"]
         install_scripts = [f"{k}: {scripts[k]}" for k in script_names_of_interest if k in scripts]
         if install_scripts:
-            for c in components:
-                c.install_scripts = install_scripts
+            root_comp.install_scripts = install_scripts
 
     return components
 
@@ -455,16 +506,24 @@ def _parse_requirements_txt(raw: str) -> list[CanonicalComponent]:
         line = line.strip()
         if not line or line.startswith("#") or line.startswith("-"):
             continue
-        # Split inline comments
-        if " #" in line:
-            line = line.split(" #")[0].strip()
+        # Split inline comments (handles both " #" and "\t#")
+        if "#" in line:
+            line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
 
-        match = re.match(r'^([a-zA-Z0-9._-]+)(?:\[[^\]]*\])?\s*([><=!~^]=?\s*[\d.a-zA-Z*+-]+(?:\s*,\s*[><=!~^]=?\s*[\d.a-zA-Z*+-]+)*)?', line)
+        match = re.match(
+            r'^([a-zA-Z0-9._-]+)(?:\[[^\]]*\])?\s*([><=!~^]=?\s*[\d.a-zA-Z*+-]+(?:\s*,\s*[><=!~^]=?\s*[\d.a-zA-Z*+-]+)*)?',
+            line,
+        )
         if match:
             name = match.group(1).strip()
             version_spec = (match.group(2) or "").strip()
-            version = re.sub(r'^[><=!~^]+\s*', '', version_spec.split(",")[0]).strip() if version_spec else ""
             is_pinned = _is_python_pinned(version_spec)
+            # Only treat exact == pins as installed exact versions (never turn >=2.0,<3.0 into 2.0 — ISS-40)
+            version = ""
+            if is_pinned:
+                version = re.sub(r'^===?\s*', '', version_spec.split(",")[0]).strip()
             purl = _generate_purl("pypi", name, version)
 
             components.append(CanonicalComponent(
@@ -525,28 +584,40 @@ def _parse_package_lock(raw: str) -> list[CanonicalComponent]:
     # Lockfile v2 & v3 format ("packages" key)
     packages = data.get("packages", {})
     if packages and isinstance(packages, dict):
-        root_pkg = packages.get("", {})
-        root_declared_deps = dict(root_pkg.get("dependencies", {}))
-        root_declared_dev_deps = dict(root_pkg.get("devDependencies", {}))
+        root_pkg = packages.get("", {}) if isinstance(packages.get(""), dict) else {}
+        root_declared_deps = dict(root_pkg.get("dependencies") or {})
+        root_declared_dev_deps = dict(root_pkg.get("devDependencies") or {})
+        root_declared_opt_deps = dict(root_pkg.get("optionalDependencies") or {})
+        root_declared_peer_deps = dict(root_pkg.get("peerDependencies") or {})
+        all_root_declared = (
+            set(root_declared_deps)
+            | set(root_declared_dev_deps)
+            | set(root_declared_opt_deps)
+            | set(root_declared_peer_deps)
+        )
+        path_map: Dict[str, CanonicalComponent] = {"": root_comp}
 
-        # First pass: Create all components
+        # First pass: Create all components keyed strictly by full path (ISS-29)
         for path, info in packages.items():
-            if not path or path == "":
+            if not path or path == "" or not isinstance(info, dict):
                 continue
             parts = path.split("node_modules/")
             name = parts[-1]
             if not name:
                 continue
 
-            version = info.get("version", "")
-            is_direct = name in root_declared_deps or name in root_declared_dev_deps or len(parts) == 2
-            dev = info.get("dev", False) or name in root_declared_dev_deps
+            version = str(info.get("version") or "")
+            # Direct ONLY if declared in root package.json (never assume len(parts) == 2 — hoisted transitives!)
+            is_direct = name in all_root_declared and len(parts) == 2
+            dev = bool(info.get("dev", False)) or (
+                is_direct and name in root_declared_dev_deps and name not in root_declared_deps
+            )
             scope = "development" if dev else "runtime"
             is_pinned = _is_npm_pinned(version)
             purl = _generate_purl("npm", name, version)
 
             comp = CanonicalComponent(
-                component_id=name,
+                component_id=path,
                 name=name,
                 version=version,
                 ecosystem="npm",
@@ -559,46 +630,69 @@ def _parse_package_lock(raw: str) -> list[CanonicalComponent]:
             if purl not in seen_purls:
                 seen_purls.add(purl)
                 components.append(comp)
-            comp_map[path] = comp
-            comp_map[name] = comp
+            path_map[path] = comp
+
+        def _resolve_npm_path(parent_path: str, child_name: str) -> Optional[CanonicalComponent]:
+            # Walk up the node_modules nesting chain per Node.js resolution rules
+            if parent_path:
+                prefix = parent_path
+                while prefix:
+                    candidate = f"{prefix}/node_modules/{child_name}"
+                    if candidate in path_map:
+                        return path_map[candidate]
+                    idx = prefix.rfind("/node_modules/")
+                    if idx == -1:
+                        break
+                    prefix = prefix[:idx]
+            return path_map.get(f"node_modules/{child_name}")
 
         # Link root dependencies
-        for dep_name in list(root_declared_deps.keys()) + list(root_declared_dev_deps.keys()):
-            target = comp_map.get(dep_name)
+        for dep_name in dict.fromkeys(
+            list(root_declared_deps)
+            + list(root_declared_dev_deps)
+            + list(root_declared_opt_deps)
+            + list(root_declared_peer_deps)
+        ):
+            target = _resolve_npm_path("", dep_name)
             if target and target.purl not in root_comp.dependencies:
                 root_comp.dependencies.append(target.purl)
 
-        # Second pass: Extract real dependencies per package
+        # Second pass: Extract real dependencies per package using full path lookup
         for path, info in packages.items():
-            if not path or path == "":
+            if not path or path == "" or not isinstance(info, dict):
                 continue
-            parent_comp = comp_map.get(path)
+            parent_comp = path_map.get(path)
             if not parent_comp:
                 continue
 
-            pkg_deps = info.get("dependencies", {})
-            if isinstance(pkg_deps, dict):
-                for child_name in pkg_deps.keys():
-                    # Look up child package in node_modules hierarchy
-                    child_path = f"{path}/node_modules/{child_name}"
-                    child_comp = comp_map.get(child_path) or comp_map.get(child_name)
-                    if child_comp:
-                        target_id = child_comp.purl
-                        if target_id not in parent_comp.dependencies:
-                            parent_comp.dependencies.append(target_id)
+            for dep_key in ("dependencies", "optionalDependencies", "peerDependencies"):
+                pkg_deps = info.get(dep_key)
+                if isinstance(pkg_deps, dict):
+                    for child_name in pkg_deps.keys():
+                        child_comp = _resolve_npm_path(path, child_name)
+                        if child_comp:
+                            target_id = child_comp.purl
+                            if target_id not in parent_comp.dependencies:
+                                parent_comp.dependencies.append(target_id)
 
-    # Lockfile v1 fallback ("dependencies" key)
+    # Lockfile v1 fallback ("dependencies" key) — two-pass to resolve forward requires & preserve nested deps
     elif "dependencies" in data and isinstance(data.get("dependencies"), dict):
-        def walk_v1(deps_dict: dict, parent_node: CanonicalComponent, is_root: bool = False):
+        v1_nodes: list[tuple[CanonicalComponent, dict, str]] = []
+        v1_path_map: Dict[str, CanonicalComponent] = {}
+
+        def _collect_v1(deps_dict: dict, parent_node: CanonicalComponent, parent_key: str, is_root: bool):
             for name, info in deps_dict.items():
-                version = info.get("version", "")
-                dev = info.get("dev", False)
+                if not isinstance(info, dict):
+                    continue
+                version = str(info.get("version") or "")
+                dev = bool(info.get("dev", False))
                 scope = "development" if dev else "runtime"
                 is_pinned = _is_npm_pinned(version)
                 purl = _generate_purl("npm", name, version)
+                node_key = f"{parent_key}/node_modules/{name}" if parent_key else f"node_modules/{name}"
 
                 comp = CanonicalComponent(
-                    component_id=name,
+                    component_id=node_key,
                     name=name,
                     version=version,
                     ecosystem="npm",
@@ -611,34 +705,50 @@ def _parse_package_lock(raw: str) -> list[CanonicalComponent]:
                 if purl not in seen_purls:
                     seen_purls.add(purl)
                     components.append(comp)
-
                 if comp.purl not in parent_node.dependencies:
                     parent_node.dependencies.append(comp.purl)
+                v1_path_map[node_key] = comp
+                v1_nodes.append((comp, info, node_key))
 
-                # Nested dependencies or "requires"
-                sub_deps = info.get("dependencies", {})
+                sub_deps = info.get("dependencies")
                 if isinstance(sub_deps, dict) and sub_deps:
-                    walk_v1(sub_deps, comp, is_root=False)
-                elif "requires" in info and isinstance(info["requires"], dict):
-                    # v1 requires map child names
-                    for req_name in info["requires"].keys():
-                        req_comp = comp_map.get(req_name)
-                        if req_comp and req_comp.purl not in comp.dependencies:
-                            comp.dependencies.append(req_comp.purl)
+                    _collect_v1(sub_deps, comp, node_key, is_root=False)
 
-                comp_map[name] = comp
+        def _resolve_v1(parent_key: str, req_name: str) -> Optional[CanonicalComponent]:
+            prefix = parent_key
+            while prefix:
+                cand = f"{prefix}/node_modules/{req_name}"
+                if cand in v1_path_map:
+                    return v1_path_map[cand]
+                idx = prefix.rfind("/node_modules/")
+                if idx == -1:
+                    break
+                prefix = prefix[:idx]
+            return v1_path_map.get(f"node_modules/{req_name}")
 
-        walk_v1(data["dependencies"], root_comp, is_root=True)
+        _collect_v1(data["dependencies"], root_comp, "", is_root=True)
+        for comp, info, node_key in v1_nodes:
+            reqs = info.get("requires")
+            if isinstance(reqs, dict):
+                for req_name in reqs.keys():
+                    req_comp = _resolve_v1(node_key, req_name)
+                    if req_comp and req_comp.purl not in comp.dependencies:
+                        comp.dependencies.append(req_comp.purl)
 
     return components
 
 
 # ---------- 6. poetry.lock ----------
 
+def _pep503_normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", (name or "").strip()).lower()
+
+
 def _parse_poetry_lock(raw: str) -> list[CanonicalComponent]:
+    """Parse poetry.lock via Python 3.11 stdlib tomllib (supports Poetry 1.2+ groups — ISS-40)."""
     components = []
-    comp_by_name: Dict[str, CanonicalComponent] = {}
-    dep_mappings: Dict[str, List[str]] = {}
+    comps_by_norm: Dict[str, List[CanonicalComponent]] = {}
+    dep_mappings: list[tuple[CanonicalComponent, List[str]]] = []
 
     root_comp = CanonicalComponent(
         component_id="poetry-project",
@@ -652,60 +762,55 @@ def _parse_poetry_lock(raw: str) -> list[CanonicalComponent]:
     )
     components.append(root_comp)
 
-    package_blocks = re.split(r'(?m)^\[\[package\]\]', raw)
-    for block in package_blocks[1:]:
-        name_match = re.search(r'(?m)^name\s*=\s*["\']([^"\']+)["\']', block)
-        version_match = re.search(r'(?m)^version\s*=\s*["\']([^"\']+)["\']', block)
-        category_match = re.search(r'(?m)^category\s*=\s*["\']([^"\']+)["\']', block)
-        if name_match:
-            name = name_match.group(1).strip()
-            version = version_match.group(1).strip() if version_match else ""
-            category = category_match.group(1).strip().lower() if category_match else "main"
-            scope = "development" if category == "dev" else "runtime"
-            is_pinned = bool(version)
-            purl = _generate_purl("pypi", name, version)
+    data = tomllib.loads(raw)
+    for pkg in data.get("package", []):
+        if not isinstance(pkg, dict) or not pkg.get("name"):
+            continue
+        name = str(pkg["name"]).strip()
+        version = str(pkg.get("version") or "").strip()
+        groups = pkg.get("groups")
+        category = str(pkg.get("category") or "main").strip().lower()
+        if isinstance(groups, list) and groups:
+            is_dev = all(str(g).lower() in ("dev", "test", "lint", "docs") for g in groups)
+        else:
+            is_dev = category == "dev"
+        scope = "development" if is_dev else "runtime"
+        is_pinned = bool(version)
+        purl = _generate_purl("pypi", name, version)
+        norm = _pep503_normalize(name)
 
-            comp = CanonicalComponent(
-                component_id=name,
-                name=name,
-                version=version,
-                ecosystem="pypi",
-                purl=purl,
-                scope=scope,
-                is_direct=True,
-                is_pinned=is_pinned,
-                dependencies=[],
-            )
-            components.append(comp)
-            comp_by_name[name.lower()] = comp
+        comp = CanonicalComponent(
+            component_id=purl,
+            name=name,
+            version=version,
+            ecosystem="pypi",
+            purl=purl,
+            scope=scope,
+            is_direct=False,
+            is_pinned=is_pinned,
+            dependencies=[],
+        )
+        components.append(comp)
+        comps_by_norm.setdefault(norm, []).append(comp)
 
-            # Extract [package.dependencies] block
-            deps_match = re.search(r'(?m)^\[package\.dependencies\](.*?)(?=\n\[|\Z)', block, re.DOTALL)
-            if deps_match:
-                deps_text = deps_match.group(1)
-                dep_names = re.findall(r'(?m)^([a-zA-Z0-9._-]+)\s*=', deps_text)
-                dep_mappings[name.lower()] = [d.lower() for d in dep_names]
+        pkg_deps = pkg.get("dependencies")
+        if isinstance(pkg_deps, dict):
+            dep_mappings.append((comp, [_pep503_normalize(d) for d in pkg_deps.keys()]))
 
-    # Link relationships from lockfile
-    transitive_names = set()
-    for parent_name, children in dep_mappings.items():
-        parent_comp = comp_by_name.get(parent_name)
-        if parent_comp:
-            for child_name in children:
-                child_comp = comp_by_name.get(child_name)
-                if child_comp:
-                    if child_comp.purl not in parent_comp.dependencies:
-                        parent_comp.dependencies.append(child_comp.purl)
-                    transitive_names.add(child_name)
+    transitive_purls = set()
+    for parent_comp, children in dep_mappings:
+        for child_norm in children:
+            for child_comp in comps_by_norm.get(child_norm, []):
+                if child_comp.purl not in parent_comp.dependencies:
+                    parent_comp.dependencies.append(child_comp.purl)
+                transitive_purls.add(child_comp.purl)
 
-    # Direct packages: packages not depended on by other packages (or all top packages)
     for comp in components:
-        if comp != root_comp:
-            if comp.name.lower() in transitive_names:
-                comp.is_direct = False
-            else:
+        if comp is not root_comp:
+            if comp.purl not in transitive_purls:
                 comp.is_direct = True
-                root_comp.dependencies.append(comp.purl)
+                if comp.purl not in root_comp.dependencies:
+                    root_comp.dependencies.append(comp.purl)
 
     return components
 
@@ -713,13 +818,18 @@ def _parse_poetry_lock(raw: str) -> list[CanonicalComponent]:
 # ---------- Helpers ----------
 
 def _generate_purl(ecosystem: str, name: str, version: str = "") -> str:
-    """Generate a valid Package URL."""
+    """Generate a canonical Package URL (PEP 503 for PyPI, %40 encoding for scoped npm — ISS-40)."""
     eco_map = {"npm": "npm", "pypi": "pypi", "maven": "maven", "golang": "golang"}
-    purl_type = eco_map.get(ecosystem.lower(), ecosystem.lower()) if ecosystem else "generic"
+    purl_type = eco_map.get((ecosystem or "").lower(), (ecosystem or "generic").lower())
+    clean_name = (name or "").strip()
+    if purl_type == "pypi":
+        clean_name = _pep503_normalize(clean_name)
+    elif purl_type == "npm" and clean_name.startswith("@"):
+        clean_name = "%40" + clean_name[1:]
     clean_v = re.sub(r'^[><=!~^]+', '', version).strip() if version else ""
     if clean_v:
-        return f"pkg:{purl_type}/{name}@{clean_v}"
-    return f"pkg:{purl_type}/{name}"
+        return f"pkg:{purl_type}/{clean_name}@{clean_v}"
+    return f"pkg:{purl_type}/{clean_name}"
 
 
 def _ecosystem_from_purl(purl: str) -> str:
@@ -731,15 +841,15 @@ def _ecosystem_from_purl(purl: str) -> str:
 
 
 def _is_npm_pinned(version: str) -> Optional[bool]:
-    """Check if an npm version specifier is pinned."""
+    """Check if an npm version specifier is strictly pinned (exact semver only)."""
     if not version:
         return None
     v = version.strip()
-    if v in ("*", "latest"):
+    if v in ("*", "latest") or "||" in v or " " in v:
         return False
-    if v.startswith("^") or v.startswith("~") or v.startswith(">") or v.startswith("<"):
+    if v.startswith(("^", "~", ">", "<", "workspace:", "file:", "git+", "http:", "https:")):
         return False
-    if re.match(r'^\d+\.\d+\.\d+', v):
+    if re.fullmatch(r'v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?', v):
         return True
     return False
 

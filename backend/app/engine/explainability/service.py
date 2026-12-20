@@ -7,7 +7,9 @@ CRITICAL ARCHITECTURE INVARIANT:
 The LLM/AI NEVER determines risk scores, severities, or policy decisions.
 It only produces descriptive explanations based on deterministic evidence.
 """
+import html
 import logging
+import re
 from typing import Optional
 
 from app.core.config import settings
@@ -16,14 +18,24 @@ from app.engine.ai.providers import NVIDIANIMProvider
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_llm_text(text: str, max_len: int = 1200) -> str:
+    """Strip HTML/script tags, control chars, and bound untrusted LLM text output (ISS-31)."""
+    clean = html.unescape(str(text or ""))
+    clean = re.sub(r"(?is)<script.*?>.*?</script>", "", clean)
+    clean = re.sub(r"(?is)<[^>]+>", "", clean)
+    clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", clean)
+    return clean.strip()[:max_len]
+
+
 class ExplainabilityService:
     """Service generating explainability narratives for scans."""
 
     @staticmethod
-    def generate_explanation(scan_report: dict) -> dict:
+    def generate_explanation(scan_report: dict, *, allow_llm: bool = False) -> dict:
         """Synthesize explainability from canonical scan report data.
 
-        Always produces deterministic explanation. Enriches with NVIDIA NIM if configured and reachable.
+        Always produces deterministic explanation. Enriches with NVIDIA NIM ONLY when
+        explicitly permitted (allow_llm=True), ENABLE_LLM is True, and a provider is configured (ISS-31).
         """
         summary = scan_report.get("summary", {})
         findings = scan_report.get("findings", [])
@@ -32,7 +44,8 @@ class ExplainabilityService:
 
         score = summary.get("overall_score", 0.0)
         level = summary.get("risk_level", "LOW")
-        confidence = summary.get("confidence", 0.5)
+        raw_conf = summary.get("confidence")
+        confidence = float(raw_conf) if raw_conf is not None else None
         quality = summary.get("data_quality", "UNKNOWN")
 
         # 1. Deterministic evidence analysis
@@ -65,36 +78,43 @@ class ExplainabilityService:
             if action:
                 recommendations.append(f"{f.get('component_name', 'Component')}: {action}")
 
+        conf_label = f"{int(confidence * 100)}% confidence" if confidence is not None else "Unknown confidence"
         result = {
             "deterministic_summary": deterministic_summary,
             "primary_risk_driver": top_category,
-            "confidence_assessment": f"{int(confidence * 100)}% confidence ({quality} data quality)",
+            "confidence_assessment": f"{conf_label} ({quality} data quality)",
             "policy_impact": f"Policy decision: {policy}",
             "recommendations": recommendations,
             "llm_summary": None,
-            "llm_status": "disabled" if not settings.ENABLE_LLM else "offline",
+            "llm_status": "disabled" if not settings.ENABLE_LLM else "deferred",
         }
 
-        # 3. Optional NVIDIA NIM narrative (strictly non-authoritative)
+        # 3. Optional NVIDIA NIM narrative (strictly non-authoritative, gated on ENABLE_LLM AND allow_llm — ISS-31)
         provider = NVIDIANIMProvider()
-        result["llm_provider"] = provider.name if provider.is_available() else "deterministic-security-analyst"
-        if settings.ENABLE_LLM or provider.is_available():
-            if not provider.is_available():
-                logger.warning("SCS_NVIDIA_NIM_API_KEY is not configured. Using deterministic explanation.")
-                result["llm_status"] = "offline"
-                return result
+        llm_enabled = bool(settings.ENABLE_LLM) and provider.is_available()
+        result["llm_provider"] = provider.name if llm_enabled else "deterministic-security-analyst"
+        if not settings.ENABLE_LLM:
+            result["llm_status"] = "disabled"
+            return result
+        if not allow_llm:
+            return result
+        if not provider.is_available():
+            logger.warning("SCS_NVIDIA_NIM_API_KEY is not configured. Using deterministic explanation.")
+            result["llm_status"] = "offline"
+            return result
 
-            system_prompt = "You are a concise application security explainability assistant."
-            prompt = (
-                f"Summarize this deterministic security evidence in 2 sentences. "
-                f"DO NOT invent facts or change numbers. "
-                f"Score: {score}/100 ({level}). Primary driver: {top_category}. Policy: {policy}. Critical issues: {critical_count}."
-            )
-            llm_resp = provider.generate(prompt=prompt, system_prompt=system_prompt, expect_json=False)
-            if llm_resp:
-                result["llm_summary"] = llm_resp
-                result["llm_status"] = "online"
-            else:
-                result["llm_status"] = "unavailable"
+        system_prompt = "You are a concise application security explainability assistant."
+        prompt = (
+            "Summarize this deterministic security evidence in 2 sentences. "
+            "DO NOT invent facts or change numbers.\n"
+            f"<<<EVIDENCE>>>\nScore: {score}/100 ({level}). Primary driver: {top_category}. "
+            f"Policy: {policy}. Critical issues: {critical_count}.\n<<<END_EVIDENCE>>>"
+        )
+        llm_resp = provider.generate(prompt=prompt, system_prompt=system_prompt, expect_json=False)
+        if llm_resp:
+            result["llm_summary"] = _sanitize_llm_text(llm_resp)
+            result["llm_status"] = "online"
+        else:
+            result["llm_status"] = "unavailable"
 
         return result

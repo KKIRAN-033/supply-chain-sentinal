@@ -1,9 +1,22 @@
 """OSV.dev vulnerability intelligence client (/v1/query, /v1/querybatch, /v1/vulns/{id})."""
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
+
+@dataclass(frozen=True)
+class OSVQueryResult:
+    """Immutable per-request OSV query result distinguishing clean empty vs failure (ISS-08)."""
+
+    records: List[Any] = field(default_factory=list)
+    status: Literal["OK", "ERROR", "DISABLED"] = "OK"
+    error: Optional[str] = None
+    status_code: Optional[int] = None
+    timed_out: bool = False
 
 from app.core.config import settings
 from app.engine.intelligence.base import VulnerabilityProvider, VulnerabilityRecord
@@ -156,9 +169,9 @@ def _extract_osv_affected_entries(
                 if expr not in bucket["affected_versions"]:
                     bucket["affected_versions"].append(expr)
 
-        # Preserve explicit enumerated versions when ranges were omitted
+        # Preserve explicit enumerated versions when ranges were omitted (bounded at 500 instead of 50 — ISS-42)
         if not bucket["affected_versions"] and isinstance(aff.get("versions"), list):
-            for ver in aff["versions"][:50]:
+            for ver in aff["versions"][:500]:
                 if isinstance(ver, str) and ver.strip() and ver.strip() not in bucket["affected_versions"]:
                     bucket["affected_versions"].append(ver.strip())
 
@@ -254,6 +267,16 @@ class OSVProvider(VulnerabilityProvider):
     ):
         self.api_url = (api_url or getattr(settings, "OSV_API_URL", "https://api.osv.dev/v1")).strip().rstrip("/")
         self.timeout = float(timeout or getattr(settings, "OSV_TIMEOUT_SECONDS", 3.5) or 3.5)
+        self._tls = threading.local()
+
+    @property
+    def last_error(self) -> Optional[str]:
+        """Thread-local error from the current thread's most recent legacy get_vulnerabilities() call."""
+        return getattr(self._tls, "last_error", None)
+
+    @last_error.setter
+    def last_error(self, value: Optional[str]) -> None:
+        self._tls.last_error = value
 
     @property
     def provider_name(self) -> str:
@@ -279,16 +302,17 @@ class OSVProvider(VulnerabilityProvider):
             return None, err or "Invalid OSV /vulns response"
         return data, None
 
-    def get_vulnerabilities(self, ecosystem: str, name: str, version: str) -> list[VulnerabilityRecord]:
+    def query_package(self, ecosystem: str, name: str, version: str) -> OSVQueryResult:
+        """Thread-safe per-request single-package query returning explicit status, records, and error (ISS-08)."""
         if not self.is_available():
-            return []
+            return OSVQueryResult(records=[], status="DISABLED", error=None, status_code=None, timed_out=False)
 
         osv_eco = _to_osv_ecosystem(ecosystem)
         payload: Dict[str, Any] = {"package": {"name": name, "ecosystem": osv_eco}}
         if version:
             payload["version"] = version
 
-        data, err, _ = fetch_json_with_retries(
+        data, err, status_code = fetch_json_with_retries(
             "POST",
             f"{self.api_url}/query",
             json_body=payload,
@@ -297,16 +321,30 @@ class OSVProvider(VulnerabilityProvider):
             backoff_seconds=0.2,
         )
         if err or not isinstance(data, dict):
-            logger.debug("OSV single query failed for %s@%s: %s", name, version, err)
-            return []
+            msg = err or "OSV returned invalid /query response"
+            timed_out = "timed out" in msg.lower() or "timeout" in msg.lower()
+            logger.warning("OSV single query failed for %s@%s: %s", name, version, msg)
+            return OSVQueryResult(records=[], status="ERROR", error=msg, status_code=status_code, timed_out=timed_out)
+
+        vulns_raw = data.get("vulns")
+        if vulns_raw is not None and not isinstance(vulns_raw, list):
+            msg = "OSV returned malformed /query payload (vulns is not a list)"
+            logger.warning("OSV single query failed for %s@%s: %s", name, version, msg)
+            return OSVQueryResult(records=[], status="ERROR", error=msg, status_code=status_code, timed_out=False)
 
         records: List[VulnerabilityRecord] = []
-        for vuln in data.get("vulns") or []:
+        for vuln in vulns_raw or []:
             recs = normalize_osv_vuln(vuln, fallback_ecosystem=ecosystem, fallback_pkg=name)
             for rec in recs:
                 if rec.advisory_status == "ACTIVE":
                     records.append(rec)
-        return records
+        return OSVQueryResult(records=records, status="OK", error=None, status_code=status_code, timed_out=False)
+
+    def get_vulnerabilities(self, ecosystem: str, name: str, version: str) -> list[VulnerabilityRecord]:
+        """Legacy list-returning wrapper. Use query_package() for explicit error vs clean-empty discrimination."""
+        res = self.query_package(ecosystem, name, version)
+        self.last_error = res.error
+        return res.records
 
     def query_batch(
         self,
@@ -497,4 +535,9 @@ class OSVProvider(VulnerabilityProvider):
             "failed_batch_chunks": failed_batch_chunks,
             "max_source_updated_at": max_source_updated,
         }
-        return all_records, meta, (last_error or (hydrate_errors[0] if hydrate_errors and not fetched_count else None))
+        batch_err = last_error or (
+            f"Partial OSV hydration failure ({len(hydrate_errors)} failed): {hydrate_errors[0]}"
+            if hydrate_errors
+            else None
+        )
+        return all_records, meta, batch_err

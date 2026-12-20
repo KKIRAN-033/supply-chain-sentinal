@@ -46,15 +46,23 @@ def _distance(s1: str, s2: str) -> int:
     return _builtin_levenshtein(s1, s2)
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=4)
+def _load_protected_packages_cached(path_str: str, mtime_ns: int) -> dict[str, list[str]]:
+    with open(path_str, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 def _load_protected_packages() -> dict[str, list[str]]:
-    """Load protected/popular package dictionary."""
+    """Load protected/popular package dictionary with mtime-keyed caching (ISS-56)."""
     path = settings.DATA_DIR / "protected_packages.json"
     try:
         if path.exists():
-            with open(path, "r") as f:
-                return json.load(f)
+            return _load_protected_packages_cached(str(path), path.stat().st_mtime_ns)
     except Exception as e:
-        logger.error(f"Failed to load protected packages: {e}")
+        logger.error("Failed to load protected packages (%s)", type(e).__name__)
     # Fallback built-in list
     return {
         "npm": [
@@ -90,7 +98,9 @@ def analyze_typosquatting(components: list[CanonicalComponent]) -> list[dict]:
 
         for protected_pkg in eco_packages:
             dist = _distance(name_lower, protected_pkg.lower())
-            if 0 < dist <= 2 and len(name_lower) > 3:
+            # Require len > 5 for edit distance 2 to reduce false positives on short legitimate names (e.g. next/nest/jest)
+            is_candidate = (dist == 1 and len(name_lower) > 3) or (dist == 2 and len(name_lower) > 5 and len(protected_pkg) > 5)
+            if is_candidate:
                 severity = "HIGH" if dist == 1 else "MEDIUM"
                 score = 80 if dist == 1 else 55
 

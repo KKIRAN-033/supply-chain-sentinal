@@ -106,10 +106,10 @@ class DependencyGraph:
         if ref in self._id_to_purl:
             return self._id_to_purl[ref]
 
-        # 3. Name match (case-insensitive)
+        # 3. Name match (case-insensitive, deterministic sorted selection — ISS-41)
         purls = self._name_to_purls.get(ref.lower())
         if purls:
-            return next(iter(purls))
+            return sorted(purls)[0]
 
         # Return as-is if no resolution
         return ref
@@ -185,13 +185,13 @@ class DependencyGraph:
                 except nx.NetworkXError:
                     return set()
             return set()
-        # Fallback BFS
+        # Fallback BFS (exclude starting node_id even on cyclic graphs — ISS-41)
         visited = set()
         queue = [node_id]
         while queue:
             current = queue.pop(0)
             for parent in self.get_dependents(current):
-                if parent not in visited:
+                if parent != node_id and parent not in visited:
                     visited.add(parent)
                     queue.append(parent)
         return visited

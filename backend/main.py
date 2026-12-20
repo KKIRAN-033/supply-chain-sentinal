@@ -1,5 +1,6 @@
 """Supply-Chain Sentinel — Hardened Production FastAPI Application Entry Point."""
 import logging
+import os
 import sys
 import time
 import uuid
@@ -10,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.v1.auth import bootstrap_admin_from_env
@@ -106,7 +108,19 @@ app.openapi = _custom_openapi
 if settings.TRUSTED_HOSTS and "*" not in settings.TRUSTED_HOSTS:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.TRUSTED_HOSTS)
 
-# 2. Strict CORS Middleware (explicit origins only unless regex explicitly configured)
+# 2. Rate Limiting Middleware (registered BEFORE CORSMiddleware so CORS headers apply to 429/503 — ISS-48)
+@app.middleware("http")
+async def rate_limiting_middleware(request: Request, call_next):
+    """Enforce request and scan creation rate limits per client IP across workers."""
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    denied = await run_in_threadpool(limiter.check, request)
+    if denied:
+        return denied
+    return await call_next(request)
+
+
+# 3. Strict CORS Middleware (wraps rate limiter so browser receives CORS headers on 429/503)
 cors_kwargs = {
     "allow_origins": settings.CORS_ORIGINS,
     "allow_credentials": True,
@@ -117,16 +131,6 @@ if settings.CORS_ORIGIN_REGEX:
     cors_kwargs["allow_origin_regex"] = settings.CORS_ORIGIN_REGEX
 
 app.add_middleware(CORSMiddleware, **cors_kwargs)
-
-
-# 3. Rate Limiting Middleware
-@app.middleware("http")
-async def rate_limiting_middleware(request: Request, call_next):
-    """Enforce request and scan creation rate limits per client IP."""
-    denied = limiter.check(request)
-    if denied:
-        return denied
-    return await call_next(request)
 
 
 # 4. Security Headers Middleware
@@ -157,7 +161,6 @@ async def security_headers_middleware(request: Request, call_next):
             "frame-ancestors 'self'"
         )
 
-    response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=()"
 
     if settings.STRICT_TRANSPORT_SECURITY and settings.ENVIRONMENT == "production":
@@ -252,45 +255,47 @@ def liveness():
 
 @app.get("/health/ready")
 def readiness():
-    """Deep readiness probe verifying database connectivity and runtime storage."""
+    """Deep readiness probe verifying database connectivity, schema readiness, and worker status (ISS-18, ISS-53)."""
     checks = {
         "database": False,
         "storage": False,
     }
 
+    db = None
     try:
         db = SessionLocal()
         db.execute(text("SELECT 1"))
-        db.close()
         checks["database"] = True
     except Exception as e:
-        logger.error(f"Readiness DB probe failed: {e}")
+        logger.error("Readiness DB probe failed (%s)", type(e).__name__)
+    finally:
+        if db is not None:
+            db.close()
 
     try:
         data_dir = settings.DATA_DIR
         data_dir.mkdir(parents=True, exist_ok=True)
-        test_file = data_dir / ".ready_probe"
-        test_file.write_text("ok")
-        test_file.unlink()
-        checks["storage"] = True
+        checks["storage"] = os.access(str(data_dir), os.W_OK)
     except Exception as e:
-        logger.error(f"Readiness storage probe failed: {e}")
+        logger.error("Readiness storage probe failed (%s)", type(e).__name__)
 
+    worker_status = scan_worker.get_status()
     all_ready = all(checks.values())
     status_code = status.HTTP_200_OK if all_ready else status.HTTP_503_SERVICE_UNAVAILABLE
 
-    db_backend = "postgresql" if (settings.DATABASE_URL or "").lower().startswith("postgresql") else "sqlite"
+    payload = {
+        "status": "ready" if all_ready else "not_ready",
+        "checks": checks,
+        "worker_alive": bool(worker_status.get("worker_alive")),
+    }
+    if (settings.ENVIRONMENT or "").lower() != "production":
+        payload["database_backend"] = (
+            "postgresql" if (settings.DATABASE_URL or "").lower().startswith("postgresql") else "sqlite"
+        )
+        payload["environment"] = settings.ENVIRONMENT
+        payload["version"] = settings.APP_VERSION
 
-    return JSONResponse(
-        status_code=status_code,
-        content={
-            "status": "ready" if all_ready else "not_ready",
-            "checks": checks,
-            "database_backend": db_backend,
-            "environment": settings.ENVIRONMENT,
-            "version": settings.APP_VERSION,
-        },
-    )
+    return JSONResponse(status_code=status_code, content=payload)
 
 
 if __name__ == "__main__":
@@ -298,4 +303,4 @@ if __name__ == "__main__":
     import os
 
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=settings.DEBUG)
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=settings.DEBUG)  # nosec B104 - local/container entrypoint

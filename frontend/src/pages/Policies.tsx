@@ -8,6 +8,14 @@ export default function Policies() {
   const [loading, setLoading] = useState(false);
   const [isGeneratingAI, setIsGeneratingAI] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
+  const canMutate = (() => {
+    try {
+      const u = JSON.parse(localStorage.getItem('sentinel_user') || 'null');
+      return u?.role === 'admin' || u?.role === 'analyst';
+    } catch {
+      return false;
+    }
+  })();
   const [form, setForm] = useState({
     name: '',
     environment: 'production',
@@ -139,7 +147,7 @@ export default function Policies() {
           </p>
         </div>
 
-        {selectedProjectId && (
+        {selectedProjectId && canMutate && (
           <div className="flex items-center gap-2.5">
             <button
               onClick={handleGenerateAI}
@@ -207,7 +215,7 @@ export default function Policies() {
       </div>
 
       {/* Manual Create Form */}
-      {showCreate && (
+      {showCreate && canMutate && (
         <div className="card border-purple-500/30 bg-purple-950/10 space-y-4">
           <div className="flex items-center justify-between">
             <h3 className="text-white font-semibold flex items-center gap-2">
@@ -283,13 +291,15 @@ export default function Policies() {
               Synthesize a tailored AI policy based on its critical production profile.
             </p>
           </div>
-          <button
-            onClick={handleGenerateAI}
-            disabled={isGeneratingAI}
-            className="bg-purple-600 hover:bg-purple-500 text-white font-medium px-5 py-2.5 rounded-lg text-sm inline-flex items-center gap-2 shadow-lg shadow-purple-600/20"
-          >
-            ✨ Synthesize AI Policy for {selectedProject?.name}
-          </button>
+          {canMutate && (
+            <button
+              onClick={handleGenerateAI}
+              disabled={isGeneratingAI}
+              className="bg-purple-600 hover:bg-purple-500 text-white font-medium px-5 py-2.5 rounded-lg text-sm inline-flex items-center gap-2 shadow-lg shadow-purple-600/20"
+            >
+              ✨ Synthesize AI Policy for {selectedProject?.name}
+            </button>
+          )}
         </div>
       ) : (
         /* Policies List */
@@ -327,13 +337,15 @@ export default function Policies() {
                     </span>
                   </div>
 
-                  <button
-                    onClick={() => handleDeletePolicy(p.id)}
-                    className="text-xs text-red-400 hover:text-red-300 hover:bg-red-500/10 px-2.5 py-1 rounded transition-colors self-start sm:self-auto"
-                    title="Delete Policy"
-                  >
-                    🗑️ Remove
-                  </button>
+                  {canMutate && (
+                    <button
+                      onClick={() => handleDeletePolicy(p.id)}
+                      className="text-xs text-red-400 hover:text-red-300 hover:bg-red-500/10 px-2.5 py-1 rounded transition-colors self-start sm:self-auto"
+                      title="Delete Policy"
+                    >
+                      🗑️ Remove
+                    </button>
+                  )}
                 </div>
 
                 {/* Gate Decision Matrix */}

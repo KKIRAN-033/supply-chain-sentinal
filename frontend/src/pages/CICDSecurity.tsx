@@ -32,6 +32,27 @@ jobs:
             -d "{\\"raw_content\\": \\"$(cat package.json | jq -sRr @json)\\", \\"input_type\\": \\"package_json\\"}"
 `;
 
+  const gitlabPipeline = `# .gitlab-ci.yml
+stages:
+  - security
+
+sentinel_audit:
+  stage: security
+  image: alpine:3.20
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - |
+      PAYLOAD=$(jq -n --rawfile content package.json '{raw_content: $content, input_type: "package_json"}')
+      curl -sf -X POST "\${SENTINEL_API_URL}/projects/\${SENTINEL_PROJECT_ID}/scans" \\
+        -H "Content-Type: application/json" \\
+        -H "X-API-Key: \${SENTINEL_API_KEY}" \\
+        -d "\$PAYLOAD"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+`;
+
   return (
     <div className="p-6 space-y-6 max-w-7xl mx-auto">
       {/* Header */}
@@ -128,7 +149,7 @@ jobs:
         </div>
 
         <pre className="p-4 rounded-lg bg-gray-950 font-mono text-xs text-green-400 overflow-x-auto border border-gray-800 leading-relaxed">
-          {githubWorkflow}
+          {activeTab === 'gitlab' ? gitlabPipeline : githubWorkflow}
         </pre>
       </div>
     </div>

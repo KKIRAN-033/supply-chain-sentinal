@@ -1,0 +1,13 @@
+# Bandit Python SAST policy for Supply-Chain Sentinel
+# Explicit scope & threshold enforcement:
+# - Targets production runtime code (`backend/app` and `backend/main.py`).
+# - CI invokes Bandit with: `--severity-level medium --confidence-level medium`
+#   (fails pipeline on any unannotated Medium/High severity + Medium/High confidence finding).
+# - Zero blind global rule skips; only audited inline `# nosec` annotations with rationale are permitted.
+
+exclude_dirs:
+  - tests
+  - data
+  - .pytest_cache
+
+skips: []

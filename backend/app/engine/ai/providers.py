@@ -74,7 +74,7 @@ def record_ai_runtime_outcome(
 def get_ai_runtime_status() -> Dict[str, Any]:
     """Return safe, secret-free runtime status for the AI analyst subsystem."""
     nim = NVIDIANIMProvider()
-    nim_ready = nim.is_available()
+    nim_ready = bool(settings.ENABLE_LLM) and nim.is_available()
     with _RUNTIME_LOCK:
         stats = dict(_AI_RUNTIME_STATS)
     return {
@@ -173,7 +173,7 @@ class NVIDIANIMProvider(AIProvider):
         self.api_key: Optional[str] = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
 
         raw_url = (base_url if base_url is not None else settings.NVIDIA_NIM_BASE_URL) or "https://integrate.api.nvidia.com/v1"
-        self.base_url: str = raw_url.strip().rstrip("/")
+        self.base_url: str = _validate_ai_base_url(raw_url.strip().rstrip("/"))
 
         raw_model = (model if model is not None else settings.NVIDIA_NIM_MODEL) or "nvidia/nemotron-3.5-lightning-30b-a3b"
         self.model: str = raw_model.strip()
@@ -520,6 +520,8 @@ class NVIDIANIMProvider(AIProvider):
                             parsed_text = self._parse_completion_response(compat_res)
                             if parsed_text and use_cache:
                                 with _RUNTIME_LOCK:
+                                    if len(_AI_RESPONSE_CACHE) >= 64:
+                                        _AI_RESPONSE_CACHE.pop(next(iter(_AI_RESPONSE_CACHE)))
                                     _AI_RESPONSE_CACHE[cache_key] = (time.monotonic(), parsed_text, self.last_usage)
                             return parsed_text
                         status = compat_res.status_code
@@ -595,8 +597,36 @@ class DeterministicAnalystProvider(AIProvider):
         return None
 
 
+def _validate_ai_base_url(url: str) -> str:
+    """Validate NVIDIA NIM base URL against SSRF / metadata targets (ISS-44)."""
+    import ipaddress
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Invalid NVIDIA NIM base URL: missing hostname")
+    is_prod = (settings.ENVIRONMENT or "").lower() == "production"
+    if scheme != "https":
+        if is_prod or not (scheme == "http" and host in ("localhost", "127.0.0.1")):
+            raise ValueError("NVIDIA NIM base URL must use HTTPS.")
+    if host in ("metadata.google.internal", "169.254.169.254"):
+        raise ValueError("NVIDIA NIM base URL cannot target metadata endpoints.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_multicast or (is_prod and (ip.is_private or ip.is_loopback)):
+            raise ValueError("NVIDIA NIM base URL cannot target private or link-local addresses.")
+    except ValueError as exc:
+        if "cannot target" in str(exc):
+            raise
+    return url
+
+
 def get_ai_provider() -> AIProvider:
-    """Retrieve active AI provider: NVIDIA NIM when configured, else deterministic fallback."""
+    """Retrieve active AI provider: NVIDIA NIM ONLY when ENABLE_LLM=True and configured, else deterministic fallback."""
+    if not settings.ENABLE_LLM:
+        return DeterministicAnalystProvider()
     nim = NVIDIANIMProvider()
     if nim.is_available():
         return nim

@@ -23,18 +23,20 @@ logger = logging.getLogger(__name__)
 
 def _finding_fingerprint(f) -> str:
     """Generate a stable identifier for matching findings across scans.
-    
-    If CVE ID is present, package + CVE forms the primary key.
-    Otherwise, package + category + title is used.
+
+    Includes ecosystem, PURL, CVE/category/title, and suppression state (ISS-41).
     """
-    pkg = getattr(f, "component_name", "") or ""
-    cve = getattr(f, "cve_id", "") or ""
-    cat = getattr(f, "category", "") or ""
-    title = getattr(f, "title", "") or ""
+    pkg = (getattr(f, "component_name", "") or "").lower()
+    purl = (getattr(f, "component_purl", "") or "").lower()
+    cve = (getattr(f, "cve_id", "") or "").upper()
+    cat = (getattr(f, "category", "") or "").upper()
+    title = (getattr(f, "title", "") or "").lower().strip()
+    eco = purl.split(":", 1)[1].split("/", 1)[0] if purl.startswith("pkg:") and "/" in purl else ""
+    sup = "sup" if getattr(f, "is_suppressed", False) else "act"
 
     if cve:
-        return f"{pkg.lower()}|cve:{cve.upper()}"
-    return f"{pkg.lower()}|{cat.upper()}|{title.lower().strip()}"
+        return f"{eco}|{purl or pkg}|cve:{cve}|{sup}"
+    return f"{eco}|{purl or pkg}|{cat}|{title}|{sup}"
 
 
 def compare_scans(db: Session, base_scan_id: str, target_scan_id: str) -> dict:

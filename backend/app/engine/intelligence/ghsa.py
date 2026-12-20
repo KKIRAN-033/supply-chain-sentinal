@@ -13,6 +13,13 @@ from app.engine.intelligence.versioning import canonicalize_ecosystem, clean_ver
 
 logger = logging.getLogger(__name__)
 
+def _sanitize_error_message(message: str, token: Optional[str]) -> str:
+    clean = str(message or "").strip()
+    if token and token in clean:
+        clean = clean.replace(token, "[REDACTED]")
+    return clean
+
+
 _GHSA_GRAPHQL_QUERY = """
 query ($updatedSince: DateTime, $publishedSince: DateTime, $first: Int!, $after: String) {
   securityAdvisories(
@@ -378,10 +385,10 @@ class GHSAProvider(VulnerabilityProvider):
                     "pages_fetched": pages_fetched,
                     "max_updated_at": max_updated,
                     "next_cursor": cursor,
-                }, err or "Invalid GitHub GraphQL response"
+                }, _sanitize_error_message(err or "Invalid GitHub GraphQL response", self.token)
 
             if data.get("errors"):
-                err_msg = str(data["errors"][0].get("message", "GitHub GraphQL error"))
+                err_msg = _sanitize_error_message(str(data["errors"][0].get("message", "GitHub GraphQL error")), self.token)
                 return records, {
                     "pages_fetched": pages_fetched,
                     "max_updated_at": max_updated,
@@ -438,11 +445,11 @@ class GHSAProvider(VulnerabilityProvider):
                 backoff_seconds=0.25,
             )
             if err or not isinstance(data, dict):
-                return [], False, err or "Invalid GitHub GraphQL response"
+                return [], False, _sanitize_error_message(err or "Invalid GitHub GraphQL response", self.token)
             if data.get("errors"):
                 err_obj = data["errors"][0] if isinstance(data["errors"][0], dict) else {}
                 err_type = str(err_obj.get("type") or "").upper()
-                err_msg = str(err_obj.get("message", "GitHub GraphQL error"))
+                err_msg = _sanitize_error_message(str(err_obj.get("message", "GitHub GraphQL error")), self.token)
                 prefix = "GitHub GraphQL rate limited" if err_type == "RATE_LIMITED" else "GitHub GraphQL error"
                 return [], False, f"{prefix}: {err_msg}"
             gql_data = data.get("data")
@@ -502,11 +509,11 @@ class GHSAProvider(VulnerabilityProvider):
                 backoff_seconds=0.25,
             )
             if err or not isinstance(data, dict):
-                return [], False, err or "Invalid GitHub GraphQL response"
+                return [], False, _sanitize_error_message(err or "Invalid GitHub GraphQL response", self.token)
             if data.get("errors"):
                 err_obj = data["errors"][0] if isinstance(data["errors"][0], dict) else {}
                 err_type = str(err_obj.get("type") or "").upper()
-                err_msg = str(err_obj.get("message", "GitHub GraphQL error"))
+                err_msg = _sanitize_error_message(str(err_obj.get("message", "GitHub GraphQL error")), self.token)
                 prefix = "GitHub GraphQL rate limited" if err_type == "RATE_LIMITED" else "GitHub GraphQL error"
                 return [], False, f"{prefix}: {err_msg}"
             gql_data = data.get("data")

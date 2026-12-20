@@ -166,9 +166,9 @@ export default function ReportsPage() {
             <div className="bg-sentinel-card p-4 rounded-lg border border-sentinel-border print:bg-gray-100">
               <span className="text-xs text-gray-400 block uppercase">Components Evaluated</span>
               <span className="text-3xl font-black text-white print:text-black mt-1 block">
-                {scanReport.summary?.total_components || 0}
+                {scanReport.summary?.total_dependencies ?? scanReport.summary?.total_components ?? (scanReport.components?.length || 0)}
               </span>
-              <span className="text-[11px] text-green-400 font-medium">100% Deterministic</span>
+              <span className="text-[11px] text-gray-400 font-medium">Parsed SBOM/Manifest</span>
             </div>
 
             <div className="bg-sentinel-card p-4 rounded-lg border border-sentinel-border print:bg-gray-100">
@@ -176,40 +176,50 @@ export default function ReportsPage() {
               <span className="text-3xl font-black text-white print:text-black mt-1 block">
                 {scanReport.findings?.length || 0}
               </span>
-              <span className="text-[11px] text-amber-400 font-medium">Verified by OSV / Rules</span>
+              <span className="text-[11px] text-amber-400 font-medium">Quality: {scanReport.summary?.data_quality || 'UNKNOWN'}</span>
             </div>
 
             <div className="bg-sentinel-card p-4 rounded-lg border border-sentinel-border print:bg-gray-100">
               <span className="text-xs text-gray-400 block uppercase">Confidence Index</span>
               <span className="text-3xl font-black text-green-400 mt-1 block">
-                {Math.round((scanReport.summary?.confidence || 0.85) * 100)}%
+                {scanReport.summary?.confidence !== undefined && scanReport.summary?.confidence !== null
+                  ? `${Math.round(scanReport.summary.confidence * 100)}%`
+                  : 'N/A'}
               </span>
-              <span className="text-[11px] text-gray-400 font-medium">Mathematical Certainty</span>
+              <span className="text-[11px] text-gray-400 font-medium">Evidence Confidence</span>
             </div>
           </div>
 
-          {/* Framework Compliance Table */}
+          {/* Framework Compliance Table — derived strictly from scan policy/provenance (ISS-51) */}
           <div className="space-y-3">
             <h3 className="text-sm font-bold text-white uppercase tracking-wider print:text-black">
-              Supply Chain Security Standards Compliance
+              Supply Chain Control Posture (Derived — Not Formal Certification)
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <div className="p-3 bg-sentinel-card rounded-lg border border-sentinel-border text-xs print:bg-gray-50">
                 <span className="font-bold text-white block print:text-black">NIST SP 800-218 (SSDF)</span>
-                <span className="text-green-400 font-semibold block mt-1">✓ Automated Verification Pass</span>
-                <p className="text-[11px] text-gray-400 mt-1">Lockfile integrity and dependency provenance verification enforced.</p>
+                <span className={`font-semibold block mt-1 ${scanReport.policy_decision === 'ALLOW' && scanReport.summary?.data_quality === 'COMPLETE' ? 'text-green-400' : 'text-amber-400'}`}>
+                  {scanReport.policy_decision === 'ALLOW' && scanReport.summary?.data_quality === 'COMPLETE'
+                    ? 'Partial Automated Evidence'
+                    : 'Not Verified / Findings Present'}
+                </span>
+                <p className="text-[11px] text-gray-400 mt-1">Reflects scan policy ({scanReport.policy_decision || 'UNKNOWN'}) and data quality ({scanReport.summary?.data_quality || 'UNKNOWN'}). Not an external audit attestation.</p>
               </div>
 
               <div className="p-3 bg-sentinel-card rounded-lg border border-sentinel-border text-xs print:bg-gray-50">
                 <span className="font-bold text-white block print:text-black">SLSA Level 2</span>
-                <span className="text-green-400 font-semibold block mt-1">✓ Tamper Protection Active</span>
-                <p className="text-[11px] text-gray-400 mt-1">Cryptographic SBOM hash recorded upon ingestion.</p>
+                <span className={`font-semibold block mt-1 ${scanReport.sbom_hash ? 'text-amber-400' : 'text-gray-400'}`}>
+                  {scanReport.sbom_hash ? 'SBOM Hash Recorded Only' : 'No Hash Recorded'}
+                </span>
+                <p className="text-[11px] text-gray-400 mt-1">Recording an SBOM SHA-256 hash does not verify signed build provenance or SLSA L2 compliance.</p>
               </div>
 
               <div className="p-3 bg-sentinel-card rounded-lg border border-sentinel-border text-xs print:bg-gray-50">
                 <span className="font-bold text-white block print:text-black">OpenSSF Best Practices</span>
-                <span className="text-green-400 font-semibold block mt-1">✓ Security Gates Enforced</span>
-                <p className="text-[11px] text-gray-400 mt-1">Automated blocking of typosquats and CISA KEV entries.</p>
+                <span className={`font-semibold block mt-1 ${scanReport.policy_decision === 'BLOCK' ? 'text-red-400' : scanReport.policy_decision === 'REVIEW' ? 'text-amber-400' : 'text-gray-300'}`}>
+                  Gate: {scanReport.policy_decision || 'UNKNOWN'}
+                </span>
+                <p className="text-[11px] text-gray-400 mt-1">Automated gate evaluates deterministic findings only; OpenSSF scorecard criteria are not evaluated.</p>
               </div>
             </div>
           </div>

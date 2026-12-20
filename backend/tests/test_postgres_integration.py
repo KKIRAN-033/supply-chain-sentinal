@@ -3,8 +3,9 @@
 Requires a real PostgreSQL instance configured via SCS_TEST_POSTGRES_URL, e.g.:
   SCS_TEST_POSTGRES_URL="postgresql://sentinel:password@localhost:5432/sentinel_test"
 
-Never substitutes SQLite. Skips cleanly with explicit reporting when live
-PostgreSQL credentials/instance are unavailable in the local test environment.
+Never substitutes SQLite. If SCS_TEST_POSTGRES_URL is not configured, tests skip.
+If configured but PostgreSQL is unreachable or initialization fails, tests fail.
+Never substitutes SQLite. in the local test environment.
 """
 import json
 import os
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from main import app  # noqa: E402
 from app.core.config import settings  # noqa: E402
+from app.core.rate_limiter import SlidingWindowRateLimiter  # noqa: E402
 from app.core.security import hash_password, hash_token, utc_now  # noqa: E402
 from app.db import base as db_base  # noqa: E402
 from app.db import repositories as repo  # noqa: E402
@@ -61,36 +63,71 @@ pytestmark = pytest.mark.skipif(
 def pg_db_env(monkeypatch):
     """Provision an isolated PostgreSQL schema per test and bind SessionLocal to it."""
     schema_name = f"scs_test_{uuid.uuid4().hex[:12]}"
-    admin_engine = create_engine(PG_TEST_URL, pool_pre_ping=True)
-    try:
-        with admin_engine.begin() as conn:
-            conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
-    except Exception as exc:
-        admin_engine.dispose()
-        pytest.skip(f"Unable to connect to PostgreSQL at SCS_TEST_POSTGRES_URL: {exc}")
-
-    pg_engine = create_engine(
-        PG_TEST_URL,
-        pool_pre_ping=True,
-        connect_args={"options": f"-csearch_path={schema_name}"},
-    )
     orig_engine = db_base.engine
     orig_db_url = settings.DATABASE_URL
-    settings.DATABASE_URL = PG_TEST_URL
-    db_base.engine = pg_engine
-    db_base.SessionLocal.configure(bind=pg_engine)
-    db_base.init_db(pg_engine)
+    orig_session_bind = db_base.SessionLocal.kw.get("bind")
+
+    admin_engine = None
+    pg_engine = None
+    schema_created = False
 
     try:
+        try:
+            admin_engine = create_engine(PG_TEST_URL, pool_pre_ping=True)
+        except Exception as exc:
+            pytest.fail(
+                f"Failed to initialize PostgreSQL engine for SCS_TEST_POSTGRES_URL ({type(exc).__name__}).",
+                pytrace=False,
+            )
+
+        try:
+            with admin_engine.begin() as conn:
+                conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+            schema_created = True
+        except Exception as exc:
+            pytest.fail(
+                f"Failed to connect to PostgreSQL or create isolated test schema "
+                f"using SCS_TEST_POSTGRES_URL ({type(exc).__name__}).",
+                pytrace=False,
+            )
+
+        try:
+            pg_engine = create_engine(
+                PG_TEST_URL,
+                pool_pre_ping=True,
+                connect_args={"options": f"-csearch_path={schema_name}"},
+            )
+
+            settings.DATABASE_URL = PG_TEST_URL
+            db_base.engine = pg_engine
+            db_base.SessionLocal.configure(bind=pg_engine)
+            db_base.init_db(pg_engine)
+
+        except Exception as exc:
+            pytest.fail(
+                f"Failed to initialize isolated PostgreSQL test schema "
+                f"({type(exc).__name__}).",
+                pytrace=False,
+            )
+
         yield pg_engine, schema_name
     finally:
-        pg_engine.dispose()
-        db_base.engine = orig_engine
-        settings.DATABASE_URL = orig_db_url
-        db_base.SessionLocal.configure(bind=orig_engine)
-        with admin_engine.begin() as conn:
-            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
-        admin_engine.dispose()
+        try:
+            if pg_engine is not None:
+                pg_engine.dispose()
+        finally:
+            try:
+                db_base.engine = orig_engine
+                settings.DATABASE_URL = orig_db_url
+                db_base.SessionLocal.configure(bind=orig_session_bind)
+            finally:
+                try:
+                    if schema_created and admin_engine is not None:
+                        with admin_engine.begin() as conn:
+                            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+                finally:
+                    if admin_engine is not None:
+                        admin_engine.dispose()
 
 
 def test_pg_concurrent_initial_admin_bootstrap(pg_db_env):
@@ -476,3 +513,96 @@ def test_pg_targeted_checks_migration_concurrent_upserts_ttl_and_cve_cna(pg_db_e
         assert "ghsa" in cov3["missing_sources"]
     finally:
         scan_db.close()
+
+
+def test_pg_distributed_rate_limiter_atomic_across_engines(pg_db_env, monkeypatch):
+    """Verify atomic PostgreSQL sliding-window rate limits across concurrent independent limiter engines."""
+    from types import SimpleNamespace
+
+    _, schema_name = pg_db_env
+    e1 = create_engine(PG_TEST_URL, pool_pre_ping=True, connect_args={"options": f"-csearch_path={schema_name}"})
+    e2 = create_engine(PG_TEST_URL, pool_pre_ping=True, connect_args={"options": f"-csearch_path={schema_name}"})
+    try:
+        monkeypatch.setattr(settings, "ENABLE_RATE_LIMITING", True)
+        monkeypatch.setattr(settings, "RATE_LIMIT_PER_MINUTE", 8)
+        monkeypatch.setattr(settings, "SCAN_RATE_LIMIT_PER_MINUTE", 3)
+
+        l1 = SlidingWindowRateLimiter(engine=e1, now_fn=lambda: 1_800_000_010.0)
+        l2 = SlidingWindowRateLimiter(engine=e2, now_fn=lambda: 1_800_000_010.0)
+        barrier = threading.Barrier(16)
+
+        def _req(path: str, method: str = "GET"):
+            return SimpleNamespace(
+                url=SimpleNamespace(path=path),
+                method=method,
+                client=SimpleNamespace(host="203.0.113.90"),
+                headers=SimpleNamespace(get=lambda k, d=None: d),
+            )
+
+        def hit_api(idx: int) -> int:
+            lim = l1 if idx % 2 == 0 else l2
+            barrier.wait(timeout=5.0)
+            resp = lim.check(_req("/api/v1/projects"))
+            return 200 if resp is None else resp.status_code
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            statuses = list(pool.map(hit_api, range(16)))
+        assert statuses.count(200) == 8
+        assert statuses.count(429) == 8
+
+        # Scan-specific limit enforced across both engines cleanly
+        l1.reset()
+        scan_statuses = [
+            200 if (l1 if i % 2 == 0 else l2).check(_req("/api/v1/projects/p1/scans", method="POST")) is None else 429
+            for i in range(5)
+        ]
+        assert scan_statuses == [200, 200, 200, 429, 429]
+        assert l1.cleanup_expired(now=1_800_000_500.0) >= 1
+
+        # Distinct-client cap enforcement & non-eviction under concurrent PostgreSQL pg_advisory_xact_lock
+        l1.reset()
+        clock = {"now": 1_800_001_000.0}
+        p1 = SlidingWindowRateLimiter(engine=e1, now_fn=lambda: clock["now"])
+        p2 = SlidingWindowRateLimiter(engine=e2, now_fn=lambda: clock["now"])
+        monkeypatch.setattr(settings, "RATE_LIMIT_PER_MINUTE", 10)
+        monkeypatch.setattr(settings, "SCAN_RATE_LIMIT_PER_MINUTE", 5)
+        monkeypatch.setattr(settings, "RATE_LIMIT_MAX_TRACKED_CLIENTS", 2)
+
+        # Client A with both API and scan scopes counts as 1 distinct tracked client
+        def _req_ip(ip: str, path: str = "/api/v1/projects", method: str = "GET"):
+            return SimpleNamespace(
+                url=SimpleNamespace(path=path),
+                method=method,
+                client=SimpleNamespace(host=ip),
+                headers=SimpleNamespace(get=lambda k, d=None: d),
+            )
+
+        assert p1.check(_req_ip("198.51.100.1")) is None
+        assert p2.check(_req_ip("198.51.100.1", "/api/v1/projects/p1/scans", "POST")) is None
+
+        # Concurrent burst of 8 distinct new clients competing for the remaining 1 slot
+        cap_barrier = threading.Barrier(8)
+
+        def race_pg_ip(idx: int) -> int:
+            lim = p1 if idx % 2 == 0 else p2
+            cap_barrier.wait(timeout=5.0)
+            res = lim.check(_req_ip(f"198.51.100.{idx + 10}"))
+            return 200 if res is None else res.status_code
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            race_codes = list(pool.map(race_pg_ip, range(8)))
+        assert race_codes.count(200) == 1
+        assert race_codes.count(503) == 7
+
+        # Existing Client A still operates cleanly and is never evicted
+        assert p1.check(_req_ip("198.51.100.1")) is None
+        assert p1.cleanup_expired(now=clock["now"]) == 0
+        with e1.connect() as pg_conn:
+            assert pg_conn.execute(text("SELECT COUNT(DISTINCT client_ip) FROM rate_limit_buckets")).scalar() == 2
+
+        # Expired buckets purge cleanly on next cycle and free slots
+        clock["now"] = 1_800_001_500.0
+        assert p2.check(_req_ip("198.51.100.99")) is None
+    finally:
+        e1.dispose()
+        e2.dispose()

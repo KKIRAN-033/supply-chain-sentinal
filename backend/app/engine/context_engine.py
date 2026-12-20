@@ -41,8 +41,9 @@ def apply_context(
         original_score = finding.get("score", 0)
         evidence = finding.get("evidence", {})
 
-        # Scope multiplier
-        scope = "runtime"  # Default assumption
+        # Preserve actual component scope (development vs runtime) instead of hardcoding runtime (ISS-43)
+        raw_scope = (finding.get("scope") or (evidence.get("scope") if isinstance(evidence, dict) else None) or "runtime")
+        scope = str(raw_scope).strip().lower()
         scope_mult = SCOPE_MULTIPLIERS.get(scope, 1.0)
 
         # Apply context
@@ -50,12 +51,14 @@ def apply_context(
         finding["score"] = min(round(contextual_score, 1), 100.0)
 
         # Record context in evidence
-        if evidence:
+        if isinstance(evidence, dict):
             evidence["context"] = {
                 "environment": environment,
                 "criticality": criticality,
+                "scope": scope,
                 "env_multiplier": env_mult,
                 "criticality_multiplier": crit_mult,
+                "scope_multiplier": scope_mult,
                 "original_score": original_score,
             }
 

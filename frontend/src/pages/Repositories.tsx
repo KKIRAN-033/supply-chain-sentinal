@@ -94,14 +94,14 @@ export default function Repositories() {
               {/* Status Details */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-3 border-t border-sentinel-border/50 text-xs text-gray-400">
                 <div>
-                  <span className="block text-gray-500 uppercase tracking-wider text-[10px]">Active Webhook</span>
-                  <span className="text-green-400 font-semibold flex items-center gap-1 mt-0.5">
-                    <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span> Listening (/api/v1/webhooks/github)
+                  <span className="block text-gray-500 uppercase tracking-wider text-[10px]">Webhook Endpoint</span>
+                  <span className="text-amber-400 font-semibold flex items-center gap-1 mt-0.5">
+                    /api/v1/webhooks/github (secret required)
                   </span>
                 </div>
                 <div>
                   <span className="block text-gray-500 uppercase tracking-wider text-[10px]">Default Branch</span>
-                  <span className="text-white font-mono mt-0.5 block">main</span>
+                  <span className="text-white font-mono mt-0.5 block">Detected from GitHub</span>
                 </div>
                 <div>
                   <span className="block text-gray-500 uppercase tracking-wider text-[10px]">Ecosystems / Formats</span>

@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     CORS_ORIGIN_REGEX: Optional[str] = None
     TRUSTED_HOSTS: list[str] = ["*"]
     TRUST_PROXY_HEADERS: bool = False
+    TRUSTED_PROXY_NETWORKS: list[str] = []
 
     # Security & Protection
     SECRET_KEY: Optional[str] = None
@@ -79,10 +80,12 @@ class Settings(BaseSettings):
     BOOTSTRAP_ADMIN_USERNAME: Optional[str] = None
     BOOTSTRAP_ADMIN_PASSWORD: Optional[str] = None
 
-    # Rate Limiting
+    # Rate Limiting (shared PostgreSQL / SQLite atomic sliding-window store)
     ENABLE_RATE_LIMITING: bool = True
     RATE_LIMIT_PER_MINUTE: int = 1200
     SCAN_RATE_LIMIT_PER_MINUTE: int = 300
+    RATE_LIMIT_WINDOW_SECONDS: int = 60
+    RATE_LIMIT_CLEANUP_INTERVAL_SECONDS: int = 60
     RATE_LIMIT_MAX_TRACKED_CLIENTS: int = 10000
 
     # Storage & Paths
@@ -131,6 +134,8 @@ class Settings(BaseSettings):
     TARGETED_REFRESH_MAX_ITEMS: int = 15
     INTELLIGENCE_SYNC_LEASE_SECONDS: int = 300
     ENABLE_INTELLIGENCE_SCHEDULER: bool = True
+    ENABLE_SCHEDULED_RESCANS: bool = True
+    SCHEDULED_RESCAN_INTERVAL_SECONDS: int = 86400
     INTELLIGENCE_MAX_RESPONSE_BYTES: int = 25 * 1024 * 1024
 
     # AI Security Analyst (NVIDIA NIM)
@@ -157,6 +162,13 @@ class Settings(BaseSettings):
             if val is not None:
                 cleaned = val.strip()
                 setattr(self, secret_field, cleaned or None)
+        # Preserve backward compatibility with ambient unprefixed GitHub tokens only when SCS_GITHUB_TOKEN is unset
+        if self.GITHUB_TOKEN is None and "GITHUB_TOKEN" not in self.model_fields_set:
+            legacy_gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+            if legacy_gh_token:
+                self.GITHUB_TOKEN = legacy_gh_token
+        if self.DATABASE_URL and self.DATABASE_URL.strip().startswith("postgres://"):
+            self.DATABASE_URL = "postgresql://" + self.DATABASE_URL.strip()[len("postgres://"):]
         self.NVIDIA_NIM_BASE_URL = (
             (self.NVIDIA_NIM_BASE_URL or "https://integrate.api.nvidia.com/v1").strip().rstrip("/")
         )
@@ -167,6 +179,10 @@ class Settings(BaseSettings):
             self.NVIDIA_NIM_TIMEOUT_SECONDS = 90.0
         if self.SCAN_INTELLIGENCE_TIMEOUT_SECONDS <= 0:
             self.SCAN_INTELLIGENCE_TIMEOUT_SECONDS = 5.0
+        if self.RATE_LIMIT_WINDOW_SECONDS < 1:
+            self.RATE_LIMIT_WINDOW_SECONDS = 60
+        if self.RATE_LIMIT_CLEANUP_INTERVAL_SECONDS < 1:
+            self.RATE_LIMIT_CLEANUP_INTERVAL_SECONDS = 60
         if self.AI_MAX_TOKENS < 1 or self.AI_MAX_TOKENS > 32768:
             self.AI_MAX_TOKENS = 2048
         if self.NVIDIA_NIM_API_KEY and "ENABLE_LLM" not in self.model_fields_set:
@@ -217,5 +233,18 @@ class Settings(BaseSettings):
                 "FATAL: SCS_TRUSTED_HOSTS must specify explicit allowed hostnames without '*' in production."
             )
 
+        if not self.ENABLE_RATE_LIMITING:
+            raise RuntimeError(
+                "FATAL: SCS_ENABLE_RATE_LIMITING must remain enabled in production."
+            )
+
+        if self.RATE_LIMIT_PER_MINUTE < 1 or self.SCAN_RATE_LIMIT_PER_MINUTE < 1:
+            raise RuntimeError(
+                "FATAL: SCS_RATE_LIMIT_PER_MINUTE and SCS_SCAN_RATE_LIMIT_PER_MINUTE must be >= 1 in production."
+            )
+        if self.RATE_LIMIT_MAX_TRACKED_CLIENTS < 1:
+            raise RuntimeError(
+                "FATAL: SCS_RATE_LIMIT_MAX_TRACKED_CLIENTS must be >= 1 in production."
+            )
 
 settings = Settings()

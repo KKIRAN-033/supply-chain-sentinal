@@ -14,7 +14,7 @@ export default function WhatIfSimulator() {
 
   // Simulation form
   const [selectedPurl, setSelectedPurl] = useState<string>(initialPurl);
-  const [action, setAction] = useState<'upgrade' | 'remove'>('upgrade');
+  const [action, setAction] = useState<'upgrade' | 'remove' | 'replace'>('upgrade');
   const [targetVersion, setTargetVersion] = useState<string>(initialTarget);
 
   const [simulating, setSimulating] = useState(false);
@@ -147,7 +147,7 @@ export default function WhatIfSimulator() {
 
           <div className="space-y-2">
             <label className="text-xs text-gray-400 uppercase tracking-wider block">Action</label>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <button
                 type="button"
                 onClick={() => setAction('upgrade')}
@@ -158,6 +158,17 @@ export default function WhatIfSimulator() {
                 }`}
               >
                 Upgrade
+              </button>
+              <button
+                type="button"
+                onClick={() => setAction('replace')}
+                className={`py-2 text-xs font-semibold rounded-lg border transition-all ${
+                  action === 'replace'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                    : 'bg-sentinel-card text-gray-400 border-sentinel-border hover:text-white'
+                }`}
+              >
+                Replace
               </button>
               <button
                 type="button"
@@ -176,7 +187,7 @@ export default function WhatIfSimulator() {
           {action === 'upgrade' && (
             <div className="space-y-2">
               <label className="text-xs text-gray-400 uppercase tracking-wider block">
-                Target Safe Version (Optional)
+                Target Safe Version (Required to Verify Mitigation)
               </label>
               <input
                 type="text"
@@ -186,7 +197,7 @@ export default function WhatIfSimulator() {
                 className="input-field text-xs py-2 font-mono"
               />
               <span className="text-[11px] text-gray-500 block">
-                Leave blank to simulate resolving all known advisory versions.
+                Leaving blank leaves findings unmitigated because a target version is required to verify advisories.
               </span>
             </div>
           )}

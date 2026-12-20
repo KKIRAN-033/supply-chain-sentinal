@@ -1,5 +1,3 @@
-import { useMemo } from 'react';
-
 interface MetricGaugeProps {
   score: number;
   label?: string;

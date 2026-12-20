@@ -68,15 +68,15 @@ export default function SettingsPage() {
           <div className="space-y-3 text-xs">
             <div className="flex justify-between py-1.5 border-b border-sentinel-border">
               <span className="text-gray-400">Active Storage Engine:</span>
-              <span className="text-green-400 font-semibold">SQLite (sentinel.db)</span>
+              <span className="text-green-400 font-semibold">Configured via backend SCS_DATABASE_URL</span>
             </div>
             <div className="flex justify-between py-1.5 border-b border-sentinel-border">
               <span className="text-gray-400">PostgreSQL Ready:</span>
-              <span className="text-sentinel-accent font-semibold">Enabled (SQLAlchemy Dialect)</span>
+              <span className="text-sentinel-accent font-semibold">SQLAlchemy Dialect (SQLite dev / PostgreSQL prod)</span>
             </div>
             <div className="flex justify-between py-1.5 border-b border-sentinel-border">
               <span className="text-gray-400">Emergency JSON Fallback:</span>
-              <span className="text-gray-300 font-semibold">Active at backend/data/json_fallback/</span>
+              <span className="text-gray-300 font-semibold">Non-production environments only</span>
             </div>
             <div className="flex justify-between py-1.5 border-b border-sentinel-border">
               <span className="text-gray-400">Intelligence Status:</span>
@@ -111,8 +111,13 @@ export default function SettingsPage() {
               <span className="text-gray-500 text-[10px]">Levenshtein distance</span>
             </div>
             <div className="bg-sentinel-surface p-3 rounded-lg border border-sentinel-border">
+              <span className="text-gray-400 block uppercase text-[10px]">Reputation Weight</span>
+              <span className="text-base font-bold text-white mt-1 block">10%</span>
+              <span className="text-gray-500 text-[10px]">Known-bad packages</span>
+            </div>
+            <div className="bg-sentinel-surface p-3 rounded-lg border border-sentinel-border">
               <span className="text-gray-400 block uppercase text-[10px]">Health & Hygiene</span>
-              <span className="text-base font-bold text-white mt-1 block">20%</span>
+              <span className="text-base font-bold text-white mt-1 block">10%</span>
               <span className="text-gray-500 text-[10px]">Unpinned wildcards</span>
             </div>
           </div>

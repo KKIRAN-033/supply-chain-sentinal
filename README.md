@@ -35,7 +35,9 @@ REACT FRONTEND → FASTAPI API → SCAN ORCHESTRATOR
 | CycloneDX JSON | ✅ Primary |
 | SPDX JSON | ✅ Primary |
 | package.json | ✅ Manifest |
+| package-lock.json (v1/v2/v3) | ✅ Lockfile |
 | requirements.txt | ✅ Manifest |
+| poetry.lock | ✅ Lockfile |
 
 ## Security Engines
 
@@ -138,7 +140,7 @@ This system provides **evidence-based risk estimation**, not prediction guarante
 
 - **Backend**: Python, FastAPI, SQLAlchemy, SQLite, NetworkX
 - **Frontend**: React, TypeScript, Vite, Tailwind CSS, Recharts, Cytoscape.js
-- **Intelligence**: Normalized persistent cache + OSV.dev, GitHub Security Advisories (GHSA), NVD API 2.0, and CISA KEV
+- **Intelligence**: Normalized persistent cache + OSV.dev, GitHub Security Advisories (GHSA), NVD API 2.0, CISA KEV, and CVE CNA (CVE Services v5)
 - **AI Security Analyst**: NVIDIA NIM (`nvidia/nemotron-3.5-lightning-30b-a3b`) with deterministic fallback
 
 ## NVIDIA NIM & Vulnerability Intelligence Configuration

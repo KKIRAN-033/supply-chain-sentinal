@@ -55,31 +55,42 @@ def _safe_fallback_path(collection: str, record_id: str) -> str:
     return target
 
 
+def _json_fallback_enabled() -> bool:
+    """Disable divergent local JSON fallback in production (ISS-39)."""
+    return (settings.ENVIRONMENT or "").lower() != "production"
+
+
 def _json_fallback_save(collection: str, record_id: str, data: dict):
-    """Emergency JSON persistence when database is unavailable."""
+    """Emergency JSON persistence when database is unavailable (disabled in production)."""
+    if not _json_fallback_enabled():
+        raise RuntimeError(f"Database persistence failed in production for {collection}/{record_id}; local JSON fallback is disabled.")
     try:
         path = _safe_fallback_path(collection, record_id)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, default=str)
         logger.warning(f"JSON fallback write: {collection}/{record_id}")
     except Exception as e:
-        logger.error(f"JSON fallback also failed: {e}")
+        logger.error("JSON fallback also failed (%s)", type(e).__name__)
 
 
 def _json_fallback_read(collection: str, record_id: str) -> Optional[dict]:
-    """Read record from emergency JSON persistence when DB read fails."""
+    """Read record from emergency JSON persistence when DB read fails (disabled in production)."""
+    if not _json_fallback_enabled():
+        return None
     try:
         path = _safe_fallback_path(collection, record_id)
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
     except Exception as e:
-        logger.error(f"JSON fallback read failed for {collection}/{record_id}: {e}")
+        logger.error("JSON fallback read failed for %s/%s (%s)", collection, record_id, type(e).__name__)
     return None
 
 
 def _json_fallback_list(collection: str) -> list[dict]:
-    """List records from emergency JSON persistence collection."""
+    """List records from emergency JSON persistence collection (disabled in production)."""
+    if not _json_fallback_enabled():
+        return []
     results = []
     try:
         safe_coll = sanitize_filename(collection)
@@ -91,7 +102,7 @@ def _json_fallback_list(collection: str) -> list[dict]:
                     with open(fpath, "r", encoding="utf-8") as f:
                         results.append(json.load(f))
     except Exception as e:
-        logger.error(f"JSON fallback list failed for {collection}: {e}")
+        logger.error("JSON fallback list failed for %s (%s)", collection, type(e).__name__)
     return results
 
 
@@ -311,14 +322,38 @@ def record_login_attempt(
     db.commit()
 
 
-def count_recent_failed_logins(db: Session, ip_address: str, window_seconds: int = 60) -> int:
+def count_recent_failed_logins(
+    db: Session,
+    ip_address: str,
+    window_seconds: int = 60,
+    username: Optional[str] = None,
+) -> int:
     cutoff = utc_now() - timedelta(seconds=window_seconds)
     # Strip tzinfo if SQLite stored naive datetime
     cutoff_naive = cutoff.replace(tzinfo=None)
+    q = db.query(LoginAttempt.id).filter(
+        LoginAttempt.ip_address == ip_address,
+        LoginAttempt.succeeded.is_(False),
+        LoginAttempt.created_at >= cutoff_naive,
+    )
+    if username is not None:
+        q = q.filter(LoginAttempt.username == username.strip().lower())
+    return q.count()
+
+
+def count_recent_failed_logins_for_username(
+    db: Session,
+    username: str,
+    window_seconds: int = 60,
+) -> int:
+    cutoff_naive = (utc_now() - timedelta(seconds=window_seconds)).replace(tzinfo=None)
+    clean_user = (username or "").strip().lower()
+    if not clean_user:
+        return 0
     return (
         db.query(LoginAttempt.id)
         .filter(
-            LoginAttempt.ip_address == ip_address,
+            LoginAttempt.username == clean_user,
             LoginAttempt.succeeded.is_(False),
             LoginAttempt.created_at >= cutoff_naive,
         )
@@ -326,11 +361,15 @@ def count_recent_failed_logins(db: Session, ip_address: str, window_seconds: int
     )
 
 
-def clear_failed_logins(db: Session, ip_address: str) -> None:
-    db.query(LoginAttempt).filter(
+def clear_failed_logins(db: Session, ip_address: str, username: Optional[str] = None) -> None:
+    """Clear recent failures ONLY for the authenticated (ip, username) pair (prevents self-reset bypass)."""
+    q = db.query(LoginAttempt).filter(
         LoginAttempt.ip_address == ip_address,
         LoginAttempt.succeeded.is_(False),
-    ).delete(synchronize_session=False)
+    )
+    if username is not None:
+        q = q.filter(LoginAttempt.username == username.strip().lower())
+    q.delete(synchronize_session=False)
     db.commit()
 
 
@@ -1535,10 +1574,8 @@ def get_audit_logs(
 ) -> list[AuditLog]:
     q = db.query(AuditLog)
     if org_id:
-        if org_id == "org_default":
-            q = q.filter(or_(AuditLog.organization_id == org_id, AuditLog.organization_id.is_(None)))
-        else:
-            q = q.filter(AuditLog.organization_id == org_id)
+        # Strict tenant isolation: never expose NULL-org rows to org_default (ISS-25)
+        q = q.filter(AuditLog.organization_id == org_id)
     if project_id:
         project_scans = {
             s.id for s in db.query(Scan.id).filter(Scan.project_id == project_id).all()

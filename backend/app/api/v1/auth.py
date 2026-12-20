@@ -63,7 +63,7 @@ class ChangePasswordRequest(BaseModel):
 class ApiKeyCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=120)
     role: str = Field(default="analyst")
-    expires_in_days: Optional[int] = Field(default=90, ge=1, le=3650)
+    expires_in_days: int = Field(default=90, ge=1, le=3650)
 
 
 class UserProfile(BaseModel):
@@ -140,17 +140,41 @@ def _issue_session_for_user(db: Session, user, ip: str, user_agent: Optional[str
     return token, expires_in
 
 
-def _check_brute_force(db: Session, ip: str) -> None:
-    failures = repo.count_recent_failed_logins(db, ip_address=ip, window_seconds=60)
-    if failures >= settings.LOGIN_MAX_FAILURES_PER_MINUTE:
+def _check_brute_force(
+    db: Session,
+    ip: str,
+    username: Optional[str] = None,
+    *,
+    action: str = "login",
+) -> None:
+    ip_failures = repo.count_recent_failed_logins(db, ip_address=ip, window_seconds=60)
+    if ip_failures >= settings.LOGIN_MAX_FAILURES_PER_MINUTE:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={
                 "code": "BRUTE_FORCE_LOCKOUT",
-                "message": "Too many failed login attempts. Please wait 60 seconds before retrying.",
+                "message": "Too many failed attempts. Please wait 60 seconds before retrying.",
             },
             headers={"Retry-After": "60"},
         )
+    if username:
+        acct_ip_failures = repo.count_recent_failed_logins(
+            db, ip_address=ip, username=username, window_seconds=60
+        )
+        # Distributed account throttle uses a higher threshold to resist trivial permanent lockout DoS
+        acct_global_failures = repo.count_recent_failed_logins_for_username(
+            db, username=username, window_seconds=300
+        )
+        global_cap = max(settings.LOGIN_MAX_FAILURES_PER_MINUTE * 3, 25)
+        if acct_ip_failures >= settings.LOGIN_MAX_FAILURES_PER_MINUTE or acct_global_failures >= global_cap:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "BRUTE_FORCE_LOCKOUT",
+                    "message": "Too many failed attempts. Please wait before retrying.",
+                },
+                headers={"Retry-After": "60"},
+            )
 
 
 @router.get("/status")
@@ -260,9 +284,9 @@ def bootstrap_initial_admin(
 def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
     """Authenticate user against DB with Argon2id verification and issue a DB-backed session token."""
     ip = get_client_ip(request)
-    _check_brute_force(db, ip)
-
     username_clean = req.username.strip().lower()
+    _check_brute_force(db, ip, username=username_clean)
+
     user = repo.get_user_by_username(db, username_clean)
 
     if not user or not user.is_active:
@@ -285,7 +309,8 @@ def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
         repo.update_user(db, user, password_hash=hash_password(req.password))
 
     repo.update_user(db, user, last_login_at=utc_now())
-    repo.clear_failed_logins(db, ip)
+    # Clear ONLY this (ip, username) pair — never reset failures targeting other accounts (ISS-27)
+    repo.clear_failed_logins(db, ip, username=username_clean)
     repo.record_login_attempt(db, ip, username_clean, succeeded=True)
 
     token, expires_in = _issue_session_for_user(db, user, ip, request.headers.get("User-Agent"))
@@ -335,7 +360,15 @@ def logout(
     principal: dict = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    """Revoke current bearer session token in database."""
+    """Revoke current bearer session token in database (API keys must be revoked via DELETE /auth/api-keys)."""
+    if principal.get("auth_type") != "session":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_AUTH_TYPE",
+                "message": "API keys cannot be logged out; revoke them via DELETE /api/v1/auth/api-keys/{key_id}.",
+            },
+        )
     auth_header = request.headers.get("Authorization") or ""
     if auth_header.lower().startswith("bearer "):
         token = auth_header[7:].strip()
@@ -356,22 +389,34 @@ def logout(
 @router.post("/change-password")
 def change_password(
     req: ChangePasswordRequest,
+    request: Request,
     principal: dict = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    """Allow an authenticated session user to rotate their own password."""
+    """Allow an authenticated session user to rotate their own password (throttled & no reuse)."""
     if principal.get("auth_type") != "session":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"code": "INVALID_AUTH_TYPE", "message": "API keys cannot change user passwords."},
         )
+    ip = get_client_ip(request)
+    pw_bucket = f"pwchange:{principal['id']}"
+    _check_brute_force(db, ip, username=pw_bucket, action="change_password")
+
     user = repo.get_user_by_id(db, principal["id"])
     if not user or not verify_password(req.current_password, user.password_hash):
+        repo.record_login_attempt(db, ip, pw_bucket, succeeded=False)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "INVALID_CREDENTIALS", "message": "Current password is incorrect."},
         )
+    if req.new_password == req.current_password:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"code": "PASSWORD_REUSE", "message": "New password must differ from current password."},
+        )
     validate_password_strength(req.new_password)
+    repo.clear_failed_logins(db, ip, username=pw_bucket)
     repo.update_user(db, user, password_hash=hash_password(req.new_password))
     repo.revoke_all_user_sessions(db, user.id)
     repo.save_audit_event(
@@ -480,6 +525,20 @@ def update_org_user(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail={"code": "INVALID_ROLE", "message": f"Role must be one of {sorted(VALID_ROLES)}"},
             )
+        if target.id == principal["id"] and target.role == "admin" and role_clean != "admin":
+            org_admins = [
+                u
+                for u in repo.list_users(db, organization_id=principal["organization_id"])
+                if u.is_active and u.role == "admin"
+            ]
+            if len(org_admins) <= 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": "LAST_ADMIN_FORBIDDEN",
+                        "message": "Cannot demote the last active admin in the organization.",
+                    },
+                )
         updates["role"] = role_clean
     if req.is_active is not None:
         if target.id == principal["id"] and not req.is_active:

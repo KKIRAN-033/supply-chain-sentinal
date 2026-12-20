@@ -128,15 +128,50 @@ def hash_token(raw_token: str) -> str:
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP; only trust forwarding headers when TRUST_PROXY_HEADERS is enabled."""
+    """Extract client IP using explicit trusted-proxy chain handling (never blindly trust leftmost spoofed XFF)."""
+    peer_ip = request.client.host if request.client else "127.0.0.1"
     if settings.TRUST_PROXY_HEADERS:
         forwarded_for = request.headers.get("X-Forwarded-For")
         if forwarded_for:
-            return forwarded_for.split(",")[0].strip()
+            hops = [h.strip() for h in forwarded_for.split(",") if h.strip()]
+            if hops:
+                trusted_nets = _parse_trusted_proxy_networks(getattr(settings, "TRUSTED_PROXY_NETWORKS", None))
+                # Walk right-to-left peeling off explicitly trusted proxy hops (or peer_ip itself)
+                for candidate in reversed(hops):
+                    if _is_trusted_proxy_ip(candidate, peer_ip, trusted_nets):
+                        continue
+                    return candidate
+                return hops[-1]
         real_ip = request.headers.get("X-Real-IP")
         if real_ip:
             return real_ip.strip()
-    return request.client.host if request.client else "127.0.0.1"
+    return peer_ip
+
+
+def _parse_trusted_proxy_networks(raw_list: Optional[list[str]]) -> list:
+    import ipaddress
+
+    nets = []
+    for entry in raw_list or []:
+        try:
+            nets.append(ipaddress.ip_network(str(entry).strip(), strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_trusted_proxy_ip(candidate: str, peer_ip: str, trusted_nets: list) -> bool:
+    import ipaddress
+
+    if candidate == peer_ip:
+        return True
+    if not trusted_nets:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return any(ip_obj in net for net in trusted_nets)
 
 
 def _authenticate_api_key(raw_key: str, db: Session) -> Optional[dict]:
@@ -158,11 +193,15 @@ def _authenticate_api_key(raw_key: str, db: Session) -> Optional[dict]:
     if role not in VALID_ROLES:
         return None
 
-    key_record.last_used_at = utc_now()
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
+    # Throttle last_used_at updates to reduce write amplification / SQLite lock contention (ISS-36)
+    now = utc_now()
+    prev_used = ensure_utc(key_record.last_used_at)
+    if prev_used is None or (now - prev_used).total_seconds() >= 60:
+        key_record.last_used_at = now
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
     org = repo.get_organization(db, key_record.organization_id)
     return {
@@ -189,8 +228,9 @@ async def validate_api_key(
     principal = _authenticate_api_key(api_key.strip(), db)
     if not principal:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "FORBIDDEN", "message": "Invalid or expired API key"},
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "INVALID_API_KEY", "message": "Invalid or expired API key"},
+            headers={"WWW-Authenticate": "APIKey"},
         )
     return principal
 
@@ -212,6 +252,16 @@ def get_current_principal(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "UNAUTHORIZED", "message": "Missing authentication credentials"},
             headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # Reject ambiguous dual-credential requests cleanly (ISS-36)
+    if bearer_token and x_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "CONFLICTING_AUTH_HEADERS",
+                "message": "Provide either Authorization Bearer token or X-API-Key, not both.",
+            },
         )
 
     # API key path (via X-API-Key header or Bearer sck_...)
@@ -300,10 +350,9 @@ def require_roles(*allowed_roles: str):
 
 
 def assert_org_access(principal: dict, resource_org_id: Optional[str]) -> None:
-    """Verify tenant/organization ownership of a resource."""
+    """Verify tenant/organization ownership of a resource (fails closed on missing org_id — ISS-36)."""
     user_org = principal.get("organization_id")
-    target_org = resource_org_id or "org_default"
-    if not user_org or user_org != target_org:
+    if not user_org or not resource_org_id or user_org != resource_org_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={

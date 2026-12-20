@@ -214,7 +214,7 @@ def build_security_context(
         "timestamp": str(scan.created_at),
         "input_format": scan.input_format or "UNKNOWN",
         "manifest_path": manifest_path,
-        "data_quality": scan.data_quality or "COMPLETE",
+        "data_quality": scan.data_quality or "UNKNOWN",
         "evidence_scope": "STATIC_SBOM_ONLY",
         "has_dependency_edges": has_dependency_edges,
         "directness_verified": directness_verified,
@@ -244,7 +244,7 @@ def build_security_context(
     context["risk"] = {
         "score": scan.overall_score or 0.0,
         "level": scan.risk_level or "LOW",
-        "confidence": scan.confidence or 0.85,
+        "confidence": scan.confidence if scan.confidence is not None else None,
         "metrics_breakdown": metrics_breakdown,
         "uncertainty": project_uncertainties,
     }
@@ -443,7 +443,8 @@ def build_security_context(
             "component_purl": resolved_purl,
             "cve_id": target_finding.cve_id or target_finding.title,
             "severity": target_finding.severity,
-            "cvss_score": target_finding.score,
+            "finding_score": target_finding.score,
+            "cvss_score": f_evidence.get("cvss_score"),
             "exploitability": f_evidence.get("exploitability", "UNKNOWN"),
             "is_kev": bool(f_evidence.get("is_kev", False)),
             "source": f_evidence.get("source", "OSV.dev"),
@@ -485,7 +486,7 @@ def build_security_context(
 
         context["reachability"] = {
             "status": getattr(target_finding, "reachability", None)
-            or f_evidence.get("reachability", "UNKNOWN" if not has_dependency_edges else "REACHABLE"),
+            or f_evidence.get("reachability", "UNKNOWN" if not has_dependency_edges else "DEPENDENCY_EDGE_ONLY"),
         }
 
         context["blast_radius"].update(

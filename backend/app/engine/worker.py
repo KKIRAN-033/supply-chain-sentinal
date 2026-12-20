@@ -222,11 +222,13 @@ class ScanWorkerLoop:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._intel_thread: Optional[threading.Thread] = None
         self.started_at: Optional[str] = None
         self.last_heartbeat_at: Optional[str] = None
         self.last_cycle_success_at: Optional[str] = None
         self.last_error: Optional[str] = None
         self._last_intel_check: float = 0.0
+        self._last_recovery_check: float = 0.0
 
     def is_alive(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and not self._stop_event.is_set())
@@ -254,6 +256,11 @@ class ScanWorkerLoop:
         self.last_heartbeat_at = self.started_at
         self._thread = threading.Thread(target=self._run, name="sentinel-scan-worker", daemon=True)
         self._thread.start()
+        # Separate daemon thread for slow intelligence sync so scans never stall (ISS-45)
+        is_test_env = (settings.ENVIRONMENT or "").lower() in ("test", "testing")
+        if getattr(settings, "ENABLE_INTELLIGENCE_SCHEDULER", True) and not is_test_env:
+            self._intel_thread = threading.Thread(target=self._run_intel_sync, name="sentinel-intel-sync", daemon=True)
+            self._intel_thread.start()
         logger.info("Durable scan worker loop started")
 
     def notify(self) -> None:
@@ -264,7 +271,32 @@ class ScanWorkerLoop:
         self._wake_event.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=timeout)
+        if self._intel_thread and self._intel_thread.is_alive():
+            self._intel_thread.join(timeout=timeout)
         logger.info("Durable scan worker loop stopped")
+
+    def _run_intel_sync(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                from app.engine.intelligence.sync_service import sync_due_sources
+
+                sync_due_sources(worker_id=_WORKER_INSTANCE_ID)
+            except Exception as exc:
+                logger.warning("Intelligence sync thread error (%s)", type(exc).__name__)
+            if getattr(settings, "ENABLE_SCHEDULED_RESCANS", True):
+                sched_db = db_base.SessionLocal()
+                try:
+                    from app.engine.monitoring.service import MonitoringService
+
+                    MonitoringService.run_due_scheduled_scans(
+                        sched_db,
+                        interval_seconds=getattr(settings, "SCHEDULED_RESCAN_INTERVAL_SECONDS", 86400),
+                    )
+                except Exception as exc:
+                    logger.warning("Scheduled rescan tick error (%s)", type(exc).__name__)
+                finally:
+                    sched_db.close()
+            self._stop_event.wait(timeout=30.0)
 
     def _run(self) -> None:
         import time as _time
@@ -277,6 +309,13 @@ class ScanWorkerLoop:
 
                 db = db_base.SessionLocal()
                 try:
+                    # Periodic runtime recovery of expired/orphaned scan jobs (ISS-45)
+                    if (_time.monotonic() - self._last_recovery_check) >= 60.0:
+                        self._last_recovery_check = _time.monotonic()
+                        recovered = repo.recover_stale_scan_jobs(db, lease_seconds=settings.SCAN_JOB_LEASE_SECONDS)
+                        if recovered.get("requeued") or recovered.get("failed"):
+                            logger.warning("Periodic stale scan recovery: %s", recovered)
+
                     queued = repo.list_queued_scan_jobs(db, limit=5)
                     scan_ids = [j.scan_id for j in queued]
                 finally:
@@ -287,23 +326,11 @@ class ScanWorkerLoop:
                         break
                     execute_scan_job(sid)
 
-                # Leased periodic intelligence synchronization (safe across multiple Uvicorn workers)
-                is_test_env = (settings.ENVIRONMENT or "").lower() in ("test", "testing")
-                if (
-                    getattr(settings, "ENABLE_INTELLIGENCE_SCHEDULER", True)
-                    and not is_test_env
-                    and (_time.monotonic() - self._last_intel_check) >= 30.0
-                ):
-                    self._last_intel_check = _time.monotonic()
-                    from app.engine.intelligence.sync_service import sync_due_sources
-
-                    sync_due_sources(worker_id=_WORKER_INSTANCE_ID)
-
                 self.last_cycle_success_at = utc_now().isoformat()
                 self.last_error = None
             except Exception as exc:
-                self.last_error = str(exc)[:300]
-                logger.warning(f"Scan worker poll error: {exc}")
+                self.last_error = type(exc).__name__
+                logger.warning("Scan worker poll error (%s)", type(exc).__name__)
 
             self._wake_event.wait(timeout=self._poll_interval)
             self._wake_event.clear()

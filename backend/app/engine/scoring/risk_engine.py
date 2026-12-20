@@ -111,7 +111,9 @@ def calculate_risk(
         blast_radius: Optional blast radius summary from DependencyGraph.
         provider_status: Optional intelligence provider health summary.
     """
-    if not findings:
+    # Exclude suppressed findings from active scoring, counts, and confidence (ISS-43)
+    active_findings = [f for f in (findings or []) if not f.get("is_suppressed")]
+    if not active_findings:
         if provider_status and provider_status.get("all_succeeded") is True:
             quality = DataQuality.COMPLETE.value
             confidence = 0.85
@@ -136,7 +138,7 @@ def calculate_risk(
 
     # Group findings by category
     by_category: dict[str, list[dict]] = defaultdict(list)
-    for f in findings:
+    for f in active_findings:
         by_category[(f.get("category") or "UNKNOWN").upper()].append(f)
 
     # Calculate per-category scores
@@ -162,19 +164,28 @@ def calculate_risk(
         weighted_score = min(weighted_score + blast_boost, 100.0)
 
     # Enforce deterministic threat-dominance floor
-    threat_floor = _compute_threat_floor(findings)
+    threat_floor = _compute_threat_floor(active_findings)
     risk_score = min(round(max(weighted_score, threat_floor), 1), 100.0)
 
-    # Confidence calculation
-    confidences = [float(f.get("confidence", 0.5)) for f in findings]
-    avg_confidence = sum(confidences) / len(confidences) if confidences else 0.5
+    # Confidence calculation: weight threat findings higher than hygiene findings so health rules cannot mask low-confidence vulns
+    weighted_conf_num = 0.0
+    weighted_conf_den = 0.0
+    for f in active_findings:
+        c_val = _extract_confidence(f, f.get("evidence") if isinstance(f.get("evidence"), dict) else {})
+        cat_w = 0.2 if (f.get("category") or "").upper() == "DEPENDENCY_HEALTH" else 1.0
+        weighted_conf_num += c_val * cat_w
+        weighted_conf_den += cat_w
+    avg_confidence = (weighted_conf_num / weighted_conf_den) if weighted_conf_den > 0 else 0.5
 
-    # Data quality assessment (based on real source coverage and provider health)
-    sources = {
-        str(f.get("evidence", {}).get("source", "")).strip()
-        for f in findings
-        if isinstance(f.get("evidence"), dict) and f.get("evidence", {}).get("source")
-    }
+    # Data quality assessment: split comma-joined multi-source strings into distinct canonical tokens (ISS-43)
+    sources: set[str] = set()
+    for f in active_findings:
+        ev = f.get("evidence")
+        if isinstance(ev, dict) and ev.get("source"):
+            for tok in str(ev["source"]).split(","):
+                clean_tok = tok.strip().lower()
+                if clean_tok:
+                    sources.add(clean_tok)
     has_provider_failures = bool(provider_status and provider_status.get("any_failed"))
 
     if has_provider_failures:
@@ -188,7 +199,7 @@ def calculate_risk(
 
     # Top 5 contributing findings
     risk_factors = []
-    for f in sorted(findings, key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]:
+    for f in sorted(active_findings, key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]:
         risk_factors.append(
             {
                 "category": f.get("category"),

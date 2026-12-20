@@ -9,6 +9,14 @@ export default function MonitoringPage() {
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const canMutate = (() => {
+    try {
+      const u = JSON.parse(localStorage.getItem('sentinel_user') || 'null');
+      return u?.role === 'admin' || u?.role === 'analyst';
+    } catch {
+      return false;
+    }
+  })();
 
   useEffect(() => {
     api.listProjects()
@@ -94,7 +102,7 @@ export default function MonitoringPage() {
             <span>📡</span> Continuous Supply Chain Monitoring
           </h1>
           <p className="text-sm text-gray-400 mt-1">
-            Real-time advisory sync, periodic manifest re-evaluation, and automated drift detection
+            Advisory feed synchronization status, worker heartbeat, and historical advisory-to-project alert matching
           </p>
         </div>
 
@@ -183,18 +191,20 @@ export default function MonitoringPage() {
                   Vulnerability Intelligence Sources
                 </h2>
                 <p className="text-[11px] text-gray-400 mt-0.5">
-                  Upstream publication vs. local application fetch timestamps (OSV.dev, GHSA, NVD 2.0, CISA KEV)
+                  Upstream publication vs. local application fetch timestamps (OSV.dev, GHSA, NVD 2.0, CISA KEV, CVE CNA)
                 </p>
               </div>
               <div className="flex items-center gap-3">
                 {syncNotice && <span className="text-xs text-gray-300 font-mono">{syncNotice}</span>}
-                <button
-                  onClick={handleManualSync}
-                  disabled={syncing}
-                  className="btn-primary text-xs py-1.5 px-3 disabled:opacity-50"
-                >
-                  {syncing ? 'Synchronizing...' : 'Sync Intelligence'}
-                </button>
+                {canMutate && (
+                  <button
+                    onClick={handleManualSync}
+                    disabled={syncing}
+                    className="btn-primary text-xs py-1.5 px-3 disabled:opacity-50"
+                  >
+                    {syncing ? 'Synchronizing...' : 'Sync Intelligence'}
+                  </button>
+                )}
               </div>
             </div>
             <div className="overflow-x-auto">
@@ -250,7 +260,12 @@ export default function MonitoringPage() {
             ) : (
               <div className="divide-y divide-sentinel-border/40">
                 {status.recent_events.map((evt: any, idx: number) => {
-                  const details = typeof evt.details === 'string' ? JSON.parse(evt.details) : evt.details;
+                  let details: any = null;
+                  if (typeof evt.details === 'string') {
+                    try { details = JSON.parse(evt.details); } catch { details = null; }
+                  } else {
+                    details = evt.details;
+                  }
                   return (
                     <div key={idx} className="p-4 hover:bg-sentinel-card/40 transition-colors flex items-start justify-between gap-4">
                       <div className="space-y-1">

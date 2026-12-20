@@ -664,8 +664,8 @@ export default function Dashboard() {
             <div className="divide-y divide-sentinel-border/40 text-xs">
               {findings.slice(0, 4).map((f, i) => {
                 const rem = f.remediation || {};
-                const fixed = f.evidence?.fixed_versions || [];
-                const targetVer = rem.target_version || (fixed.length > 0 ? fixed[0] : null);
+                // Respect backend null target_version (ISS-51)
+                const targetVer = rem.target_version ?? null;
                 return (
                   <div key={i} className="py-2.5 flex items-center justify-between gap-3">
                     <div>

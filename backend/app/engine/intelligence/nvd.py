@@ -39,13 +39,17 @@ def _extract_cpe_packages(cve: dict) -> List[Dict[str, Any]]:
                 # cpe:2.3:part:vendor:product:version:...
                 if len(parts) < 5 or parts[0] != "cpe":
                     continue
+                # Skip hardware/OS CPE parts to avoid false-positive package-name collisions (ISS-42)
+                if parts[2] in {"h", "o"}:
+                    continue
+                vendor = parts[3].strip()
                 product = parts[4].strip()
                 if not product or product in {"*", "-"}:
                     continue
 
                 bucket = grouped.setdefault(
-                    product.lower(),
-                    {"package_name": product, "affected_versions": [], "fixed_versions": []},
+                    f"{vendor.lower()}:{product.lower()}",
+                    {"package_name": product, "cpe_vendor": vendor, "affected_versions": [], "fixed_versions": []},
                 )
                 clauses: List[str] = []
                 if match.get("versionStartIncluding"):

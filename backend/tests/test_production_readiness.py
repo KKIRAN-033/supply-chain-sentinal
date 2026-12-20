@@ -67,7 +67,7 @@ def test_production_security_headers(client):
     script_directive = next((d.strip() for d in csp.split(";") if d.strip().startswith("script-src")), "")
     assert "'unsafe-inline'" not in script_directive
     assert "frame-ancestors 'self'" in csp
-    assert headers.get("X-XSS-Protection") == "1; mode=block"
+    assert "X-XSS-Protection" not in headers
     assert "geolocation=()" in headers.get("Permissions-Policy", "")
 
 

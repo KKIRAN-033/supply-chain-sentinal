@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.security import get_authorized_project, get_authorized_scan, get_current_principal
+from app.core.security import get_authorized_project, get_authorized_scan, get_current_principal, require_roles
 from app.db import repositories as repo
 from app.db.base import get_db
 from app.engine.ai.analyst import AISecurityAnalyst
@@ -32,7 +32,7 @@ class AIAnalyzeRequest(BaseModel):
 @router.post("/analyze")
 def analyze_security_context(
     req: AIAnalyzeRequest,
-    principal: dict = Depends(get_current_principal),
+    principal: dict = Depends(require_roles("admin", "analyst")),
     db: Session = Depends(get_db),
 ):
     """Unified AI Security Analyst endpoint grounded in authorized project/scan data."""
@@ -56,8 +56,11 @@ def analyze_security_context(
     except ValueError as e:
         raise HTTPException(status_code=404, detail={"code": "PROJECT_NOT_FOUND", "message": str(e)})
     except Exception as e:
-        logger.error(f"Error constructing security context: {e}")
-        raise HTTPException(status_code=500, detail={"code": "CONTEXT_BUILD_ERROR", "message": str(e)})
+        logger.error("Error constructing security context (%s)", type(e).__name__)
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "CONTEXT_BUILD_ERROR", "message": "Failed to construct scan security context."},
+        )
 
     analyst = AISecurityAnalyst()
     result = analyst.analyze(

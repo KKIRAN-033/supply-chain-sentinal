@@ -5,28 +5,53 @@ const API_BASE = RAW_API_URL
   ? (RAW_API_URL.endsWith('/api/v1') ? RAW_API_URL : `${RAW_API_URL.replace(/\/$/, '')}/api/v1`)
   : '/api/v1';
 
+export function isSafeExternalUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const url = `${API_BASE}${path}`;
   const apiKey = localStorage.getItem('sentinel_api_key') || '';
   const authToken = localStorage.getItem('sentinel_auth_token') || '';
+  const { headers: optionHeaders, signal: externalSignal, ...restOptions } = options;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string>),
+    ...((optionHeaders as Record<string, string>) || {}),
   };
+  // Send only one credential header to avoid ambiguous auth conflicts (ISS-36 / ISS-50)
   if (authToken) {
     headers['Authorization'] = `Bearer ${authToken}`;
-  }
-  if (apiKey) {
+  } else if (apiKey) {
     headers['X-API-Key'] = apiKey;
   }
-  const res = await fetch(url, {
-    headers,
-    ...options,
-  });
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30000);
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...restOptions,
+      headers,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
 
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith('/auth/login') && !path.startsWith('/auth/bootstrap')) {
       localStorage.removeItem('sentinel_auth_token');
+      localStorage.removeItem('sentinel_api_key');
       localStorage.removeItem('sentinel_user');
       window.dispatchEvent(new Event('sentinel:auth-expired'));
     }
@@ -55,12 +80,31 @@ export const api = {
     }),
   getMe: () => request<any>('/auth/me'),
   logout: () => request<any>('/auth/logout', { method: 'POST' }),
+  changePassword: (data: { current_password: string; new_password: string }) =>
+    request<any>('/auth/change-password', { method: 'POST', body: JSON.stringify(data) }),
+  listUsers: () => request<any[]>('/auth/users'),
+  createUser: (data: { username: string; name: string; password: string; role: string }) =>
+    request<any>('/auth/users', { method: 'POST', body: JSON.stringify(data) }),
+  updateUser: (userId: string, data: { name?: string; role?: string; is_active?: boolean }) =>
+    request<any>(`/auth/users/${encodeURIComponent(userId)}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  listApiKeys: () => request<any[]>('/auth/api-keys'),
+  createApiKey: (data: { name: string; role: string; expires_in_days: number }) =>
+    request<any>('/auth/api-keys', { method: 'POST', body: JSON.stringify(data) }),
+  revokeApiKey: (keyId: string) =>
+    request<any>(`/auth/api-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' }),
 
   // Projects
   listProjects: () => request<any[]>('/projects'),
+  listArchivedProjects: () => request<any[]>('/projects/archived'),
   createProject: (data: { name: string; repo_url?: string; environment?: string; criticality?: string }) =>
     request<any>('/projects', { method: 'POST', body: JSON.stringify(data) }),
-  getProject: (id: string) => request<any>(`/projects/${id}`),
+  updateProject: (id: string, data: { name?: string; repo_url?: string | null; environment?: string; criticality?: string }) =>
+    request<any>(`/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  archiveProject: (id: string) =>
+    request<any>(`/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  restoreProject: (id: string) =>
+    request<any>(`/projects/${encodeURIComponent(id)}/restore`, { method: 'POST' }),
+  getProject: (id: string) => request<any>(`/projects/${encodeURIComponent(id)}`),
   getProjectManifests: (projectId: string) => request<{manifests: {name: string, path: string, format: string, download_url: string}[]}>(`/projects/${projectId}/manifests`),
   getProjectManifestContent: (projectId: string, path: string) => request<{path: string, format: string, content: string}>(`/projects/${projectId}/manifest-content?path=${encodeURIComponent(path)}`),
   getManifestsFromUrl: (repoUrl: string) => request<{repo_url: string, manifests: {name: string, path: string, format: string, download_url: string}[]}>(`/projects/manifests-from-url?repo_url=${encodeURIComponent(repoUrl)}`),
@@ -78,8 +122,9 @@ export const api = {
   getScanReport: (scanId: string) => request<any>(`/scans/${scanId}/report`),
   getScanFindings: (scanId: string) => request<any[]>(`/scans/${scanId}/findings`),
   getScanDiff: (scanId: string, baseScanId?: string) =>
-    request<any>(`/scans/${scanId}/diff${baseScanId ? `?base_scan_id=${baseScanId}` : ''}`),
-  compareScans: (scanId: string, baseScanId: string) => request<any>(`/scans/${scanId}/compare/${baseScanId}`),
+    request<any>(`/scans/${encodeURIComponent(scanId)}/diff${baseScanId ? `?base_scan_id=${encodeURIComponent(baseScanId)}` : ''}`),
+  compareScans: (scanId: string, baseScanId: string) =>
+    request<any>(`/scans/${encodeURIComponent(scanId)}/compare/${encodeURIComponent(baseScanId)}`),
   getScanExplain: (scanId: string) => request<any>(`/scans/${scanId}/explain`),
   getScanRaw: (scanId: string) => request<{raw_content: string}>(`/scans/${scanId}/raw`),
 
@@ -120,8 +165,21 @@ export const api = {
   getMonitoringStatus: (projectId: string) =>
     request<any>(`/monitoring/${projectId}/status`),
 
+  // Persistent Alerts (ISS-19 / ISS-32)
+  listAlerts: (projectId?: string, status?: string, limit: number = 100) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (projectId) params.set('project_id', projectId);
+    if (status) params.set('status', status);
+    return request<any[]>(`/alerts?${params.toString()}`);
+  },
+  updateAlertStatus: (alertId: string, status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED') =>
+    request<any>(`/alerts/${encodeURIComponent(alertId)}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+
   // Vulnerability Intelligence
   getIntelligenceStatus: () => request<any>('/intelligence/status'),
+  getIntelligenceSources: () => request<any[]>('/intelligence/sources'),
+  getIntelligenceSyncHistory: (limit: number = 50) =>
+    request<any[]>(`/intelligence/sync-history?limit=${limit}`),
   getIntelligenceFreshness: () => request<any>('/intelligence/freshness'),
   triggerIntelligenceSync: (sources?: string[]) =>
     request<any>('/intelligence/sync', {

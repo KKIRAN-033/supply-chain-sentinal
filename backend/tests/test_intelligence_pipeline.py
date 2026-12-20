@@ -1949,7 +1949,7 @@ def test_ghsa_rest_fallback_rate_limit_schema_validation_and_timeout_budget(monk
             return _resp(url, 200, {"message": "unexpected proxy wrapper"})
         if url.endswith("/GHSA-3333-none-0003"):
             return _resp(url, 404, {"message": "Not Found"})
-        if url.endswith("/GHSA-4444-rlim-0004") or url.endswith("/GHSA-5555-next-0005"):
+        if "GHSA-4444-rlim-" in url or url.endswith("/GHSA-5555-next-0005"):
             return _resp(
                 url,
                 403,

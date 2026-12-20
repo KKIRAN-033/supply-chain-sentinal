@@ -376,7 +376,7 @@ export default function SBOMUpload() {
             ref={fileInputRef}
             onChange={handleFileChange}
             className="hidden"
-            accept=".json,.txt,.lock,.toml,.yaml,.yml"
+            accept=".json,.txt,.lock"
           />
           <p className="text-xs text-gray-400">
             📁 Or upload a local SBOM / manifest file from your computer (auto-detected on upload)

@@ -20,9 +20,10 @@ def analyze_blast_radius(
     blast_radius = {}
     vulnerable_purls = set()
 
+    threat_categories = {"VULNERABILITY", "BEHAVIORAL", "TYPOSQUATTING", "REPUTATION"}
     for finding in findings:
         purl = finding.get("component_purl", "")
-        if purl and finding.get("category") == "VULNERABILITY":
+        if purl and (finding.get("category") or "").upper() in threat_categories:
             vulnerable_purls.add(purl)
 
     for purl in vulnerable_purls:
@@ -32,8 +33,9 @@ def analyze_blast_radius(
         # Attach blast radius to relevant findings
         for finding in findings:
             if finding.get("component_purl") == purl:
-                evidence = finding.get("evidence", {})
-                evidence["blast_radius"] = radius
+                evidence = finding.setdefault("evidence", {})
+                if isinstance(evidence, dict):
+                    evidence["blast_radius"] = radius
 
     has_edges = dep_graph.number_of_edges() > 0
     total_affected = len(set().union(

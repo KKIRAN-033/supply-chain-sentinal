@@ -40,7 +40,10 @@ def _postgres_init_lock(target_engine: Engine):
     locked = False
     try:
         lock_conn = target_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
-        lock_conn.execute(text(f"SELECT pg_advisory_lock({_PG_SCHEMA_LOCK_ID})"))
+        lock_conn.execute(
+            text("SELECT pg_advisory_lock(CAST(:lock_id AS BIGINT))"),
+            {"lock_id": _PG_SCHEMA_LOCK_ID},
+        )
         locked = True
     except Exception as exc:
         logger.debug("PostgreSQL advisory init lock unavailable (%s); continuing with idempotent DDL", type(exc).__name__)
@@ -50,7 +53,10 @@ def _postgres_init_lock(target_engine: Engine):
         if lock_conn is not None:
             if locked:
                 try:
-                    lock_conn.execute(text(f"SELECT pg_advisory_unlock({_PG_SCHEMA_LOCK_ID})"))
+                    lock_conn.execute(
+                        text("SELECT pg_advisory_unlock(CAST(:lock_id AS BIGINT))"),
+                        {"lock_id": _PG_SCHEMA_LOCK_ID},
+                    )
                 except Exception:
                     pass
             try:
