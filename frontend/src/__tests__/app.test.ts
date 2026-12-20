@@ -82,11 +82,11 @@ describe('Supply-Chain Sentinel Frontend Tests', () => {
       username: 'admin@example.com',
       name: 'Admin',
       password: 'VeryStrongPassword#2026',
-      bootstrap_token: 'btok_123456789012345678901234',
+      bootstrap_token: 'test-bootstrap-token-fixture',
     });
     const headers = fetchCalls[0].init.headers as Record<string, string>;
     expect(headers['Content-Type']).toBe('application/json');
-    expect(headers['X-Bootstrap-Token']).toBe('btok_123456789012345678901234');
+    expect(headers['X-Bootstrap-Token']).toBe('test-bootstrap-token-fixture');
   });
 
   it('clears auth token, API key, and user on 401 and skips clear on /auth/login (ISS-50)', async () => {

@@ -110,6 +110,7 @@ def test_ai_provider_fallback_to_deterministic(monkeypatch):
 
 def test_nvidia_nim_successful_response_payload_and_endpoint(monkeypatch):
     """Verify NVIDIA NIM /chat/completions request format, sampling params, and response parsing."""
+    monkeypatch.setattr(settings, "ENABLE_LLM", True)
     monkeypatch.setattr(settings, "NVIDIA_NIM_API_KEY", "nvapi-test-secret-123456")
     monkeypatch.setattr(settings, "NVIDIA_NIM_BASE_URL", "https://integrate.api.nvidia.com/v1")
     monkeypatch.setattr(settings, "NVIDIA_NIM_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
@@ -982,6 +983,7 @@ def test_api_analyze_endpoint_and_audit_logging(admin_headers, monkeypatch):
         assert ai_actions[0]["details"]["fallback_used"] is True
 
         # Also verify /api/v1/ai/analyze end-to-end when NVIDIA NIM succeeds (mocked HTTP)
+        monkeypatch.setattr(settings, "ENABLE_LLM", True)
         monkeypatch.setattr(settings, "NVIDIA_NIM_API_KEY", "nvapi-endpoint-e2e-test")
         nim_body = {
             "answer": "NIM endpoint analysis completed.",
@@ -1022,6 +1024,7 @@ def test_nvidia_nim_usage_latency_cache_rate_limit_and_5xx(monkeypatch):
     from app.engine.ai.providers import get_ai_runtime_status, reset_ai_runtime_controls
 
     reset_ai_runtime_controls()
+    monkeypatch.setattr(settings, "ENABLE_LLM", True)
     monkeypatch.setattr(settings, "NVIDIA_NIM_API_KEY", "nvapi-telemetry-secret-999")
     monkeypatch.setattr(settings, "AI_MAX_REQUESTS_PER_MINUTE", 60)
 
@@ -1156,6 +1159,7 @@ def test_api_ai_status_endpoint_auth_and_redaction(admin_headers, monkeypatch):
     client = TestClient(app)
     assert client.get("/api/v1/ai/status").status_code == 401
 
+    monkeypatch.setattr(settings, "ENABLE_LLM", True)
     monkeypatch.setattr(settings, "NVIDIA_NIM_API_KEY", "nvapi-secret-must-not-leak-status")
     res = client.get("/api/v1/ai/status", headers=admin_headers)
     assert res.status_code == 200
