@@ -39,6 +39,7 @@ _SUPPORTED_MANIFEST_FORMATS = frozenset(
         "package_lock",
         "package_lock_json",
         "poetry_lock",
+        "go_mod",
         "package_json",
         "requirements_txt",
     }
@@ -51,6 +52,7 @@ _MANIFEST_PRIORITY = {
     "package_lock": 2,
     "package_lock_json": 2,
     "poetry_lock": 3,
+    "go_mod": 3,
     "package_json": 4,
     "requirements_txt": 5,
 }
@@ -370,6 +372,8 @@ def _validate_fetched_manifest(
             return None, "MALFORMED_MANIFEST", "Fetched manifest format is invalid or unrecognized."
         if hint_norm == "poetry_lock" and detected != InputFormat.POETRY_LOCK:
             return None, "MALFORMED_MANIFEST", "Fetched poetry.lock content does not match poetry.lock format."
+        if hint_norm == "go_mod" and detected != InputFormat.GO_MOD:
+            return None, "MALFORMED_MANIFEST", "Fetched go.mod content does not match go.mod format."
         if hint_norm == "requirements_txt" and detected != InputFormat.REQUIREMENTS_TXT:
             return None, "MALFORMED_MANIFEST", "Fetched requirements file contains invalid dependency syntax."
 

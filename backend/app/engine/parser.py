@@ -7,6 +7,7 @@ Supports:
 4. poetry.lock
 5. CycloneDX JSON SBOM
 6. SPDX JSON SBOM
+7. go.mod (Go modules)
 
 All formats converge into a list of CanonicalComponent with real dependency relationships.
 ZERO hardcoding. Real structural relationships only.
@@ -112,6 +113,10 @@ def detect_format(raw_content: str, hint: str = "auto") -> InputFormat:
             if strong_matches >= 1 and (all_valid / len(meaningful)) >= 0.4:
                 return InputFormat.REQUIREMENTS_TXT
 
+    # 4. Check for go.mod (Go modules manifest)
+    if _looks_like_go_mod(content):
+        return InputFormat.GO_MOD
+
     # Check hint fallback
     if hint and hint != "auto":
         mapping = {
@@ -124,6 +129,8 @@ def detect_format(raw_content: str, hint: str = "auto") -> InputFormat:
             "package_lock": InputFormat.PACKAGE_LOCK_JSON,
             "package_lock_json": InputFormat.PACKAGE_LOCK_JSON,
             "poetry_lock": InputFormat.POETRY_LOCK,
+            "go_mod": InputFormat.GO_MOD,
+            "go.mod": InputFormat.GO_MOD,
         }
         if hint.lower() in mapping:
             return mapping[hint.lower()]
@@ -140,6 +147,7 @@ def parse(raw_content: str, fmt: InputFormat) -> list[CanonicalComponent]:
         InputFormat.REQUIREMENTS_TXT: _parse_requirements_txt,
         InputFormat.PACKAGE_LOCK_JSON: _parse_package_lock,
         InputFormat.POETRY_LOCK: _parse_poetry_lock,
+        InputFormat.GO_MOD: _parse_go_mod,
     }
     parser_fn = parsers.get(fmt)
     if not parser_fn:
@@ -811,6 +819,116 @@ def _parse_poetry_lock(raw: str) -> list[CanonicalComponent]:
                 comp.is_direct = True
                 if comp.purl not in root_comp.dependencies:
                     root_comp.dependencies.append(comp.purl)
+
+    return components
+
+
+_GO_MODULE_RE = re.compile(r"^module\s+(?:\"([^\"]+)\"|([^\s]+))")
+_GO_DIRECTIVE_RE = re.compile(r"^go\s+\d+\.\d+(?:\.\d+)?\s*(?://.*)?$")
+_GO_REQUIRE_SINGLE_RE = re.compile(
+    r"^require\s+(?:\"([^\"]+)\"|([^\s]+))\s+(v\d+\.\d+\.\d+[^\s]*)\s*(?://(.*))?$"
+)
+_GO_REQUIRE_ENTRY_RE = re.compile(
+    r"^(?:\"([^\"]+)\"|([^\s]+))\s+(v\d+\.\d+\.\d+[^\s]*)\s*(?://(.*))?$"
+)
+
+
+def _looks_like_go_mod(content: str) -> bool:
+    """Strictly detect Go module manifests from content (requires module line + go or require directive)."""
+    has_module = False
+    has_go_or_require = False
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+        if _GO_MODULE_RE.match(line):
+            has_module = True
+        elif _GO_DIRECTIVE_RE.match(line) or line.startswith("require ") or line == "require (" or line == "require(":
+            has_go_or_require = True
+        if has_module and has_go_or_require:
+            return True
+    return False
+
+
+def _parse_go_mod(raw: str) -> list[CanonicalComponent]:
+    """Parse go.mod extracting module root, direct requires, and // indirect requires.
+
+    Never fabricates parent->child edges for indirect dependencies since go.mod does not
+    declare the transitive dependency graph itself.
+    """
+    module_name = ""
+    entries: dict[tuple[str, str], bool] = {}  # (module_path, version) -> is_direct
+    in_require_block = False
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+
+        if in_require_block:
+            if line.startswith(")"):
+                in_require_block = False
+                continue
+            m = _GO_REQUIRE_ENTRY_RE.match(line)
+            if m:
+                mod_path = (m.group(1) or m.group(2) or "").strip()
+                ver = (m.group(3) or "").strip()
+                comment = (m.group(4) or "").lower()
+                is_direct = "indirect" not in comment
+                key = (mod_path, ver)
+                if mod_path and ver:
+                    entries[key] = entries.get(key, False) or is_direct
+            continue
+
+        mod_match = _GO_MODULE_RE.match(line)
+        if mod_match and not module_name:
+            module_name = (mod_match.group(1) or mod_match.group(2) or "").strip()
+            continue
+
+        if re.match(r"^require\s*\(\s*(?://.*)?$", line):
+            in_require_block = True
+            continue
+
+        single_match = _GO_REQUIRE_SINGLE_RE.match(line)
+        if single_match:
+            mod_path = (single_match.group(1) or single_match.group(2) or "").strip()
+            ver = (single_match.group(3) or "").strip()
+            comment = (single_match.group(4) or "").lower()
+            is_direct = "indirect" not in comment
+            key = (mod_path, ver)
+            if mod_path and ver:
+                entries[key] = entries.get(key, False) or is_direct
+
+    root_name = module_name or "go-module"
+    root_purl = _generate_purl("golang", root_name, "")
+    root_comp = CanonicalComponent(
+        component_id=root_purl,
+        name=root_name,
+        version="",
+        ecosystem="golang",
+        purl=root_purl,
+        scope="root",
+        is_direct=True,
+        dependencies=[],
+    )
+    components: list[CanonicalComponent] = [root_comp]
+
+    for (mod_path, ver), is_direct in entries.items():
+        purl = _generate_purl("golang", mod_path, ver)
+        comp = CanonicalComponent(
+            component_id=purl,
+            name=mod_path,
+            version=ver,
+            ecosystem="golang",
+            purl=purl,
+            scope="runtime",
+            is_direct=is_direct,
+            is_pinned=True,
+            dependencies=[],
+        )
+        components.append(comp)
+        if is_direct and purl not in root_comp.dependencies:
+            root_comp.dependencies.append(purl)
 
     return components
 

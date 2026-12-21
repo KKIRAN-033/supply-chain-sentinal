@@ -316,6 +316,8 @@ def _detect_format_from_path(path: str) -> str:
         return "requirements_txt"
     if lower.endswith("poetry.lock"):
         return "poetry_lock"
+    if lower.endswith("go.mod"):
+        return "go_mod"
     if "cyclonedx" in lower or lower.endswith("bom.json"):
         return "cyclonedx"
     if "spdx" in lower:

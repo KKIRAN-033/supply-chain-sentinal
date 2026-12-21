@@ -60,6 +60,7 @@ class InputFormat(str, Enum):
     REQUIREMENTS_TXT = "requirements_txt"
     PACKAGE_LOCK_JSON = "package_lock_json"
     POETRY_LOCK = "poetry_lock"
+    GO_MOD = "go_mod"
     UNKNOWN_JSON = "unknown_json"
     MALFORMED_JSON = "malformed_json"
     UNKNOWN = "unknown"
