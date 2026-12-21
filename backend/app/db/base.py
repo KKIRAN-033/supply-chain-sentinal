@@ -99,8 +99,10 @@ def _ensure_column(target_engine: Engine, table: str, column: str, ddl_type: str
         safe_table = _validate_sql_ident(table)
         safe_column = _validate_sql_ident(column)
         with target_engine.begin() as conn:
-            conn.execute(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
-                text(f'ALTER TABLE "{safe_table}" ADD COLUMN "{safe_column}" {ddl_type}')  # nosec B608 - static internal DDL only
+            conn.execute(
+                text(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                    f'ALTER TABLE "{safe_table}" ADD COLUMN "{safe_column}" {ddl_type}'  # nosec B608 - static internal DDL only
+                )
             )
         logger.info(f"Migrated schema: added column {safe_table}.{safe_column}")
 
@@ -119,8 +121,10 @@ def _ensure_index(target_engine: Engine, table: str, column: str, index_name: st
         safe_column = _validate_sql_ident(column)
         safe_index = _validate_sql_ident(index_name)
         with target_engine.begin() as conn:
-            conn.execute(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
-                text(f'CREATE INDEX IF NOT EXISTS "{safe_index}" ON "{safe_table}" ("{safe_column}")')  # nosec B608 - static internal DDL only
+            conn.execute(
+                text(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                    f'CREATE INDEX IF NOT EXISTS "{safe_index}" ON "{safe_table}" ("{safe_column}")'  # nosec B608 - static internal DDL only
+                )
             )
         logger.info(f"Migrated schema: ensured index {safe_index} on {safe_table}.{safe_column}")
 
@@ -435,8 +439,10 @@ def _ensure_postgres_column_default(target_engine: Engine, table: str, column: s
     safe_table = _validate_sql_ident(table)
     safe_column = _validate_sql_ident(column)
     with target_engine.begin() as conn:
-        conn.execute(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
-            text(f'ALTER TABLE "{safe_table}" ALTER COLUMN "{safe_column}" SET DEFAULT {default_expr}')  # nosec B608 - static internal DDL only
+        conn.execute(
+            text(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                f'ALTER TABLE "{safe_table}" ALTER COLUMN "{safe_column}" SET DEFAULT {default_expr}'  # nosec B608 - static internal DDL only
+            )
         )
     logger.info(f"Migrated schema: set PostgreSQL DEFAULT {default_expr} on {safe_table}.{safe_column}")
 
