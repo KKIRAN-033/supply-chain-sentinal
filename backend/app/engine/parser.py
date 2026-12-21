@@ -8,6 +8,7 @@ Supports:
 5. CycloneDX JSON SBOM
 6. SPDX JSON SBOM
 7. go.mod (Go modules)
+8. Cargo.toml (Rust / crates.io)
 
 All formats converge into a list of CanonicalComponent with real dependency relationships.
 ZERO hardcoding. Real structural relationships only.
@@ -44,6 +45,22 @@ def detect_format(raw_content: str, hint: str = "auto") -> InputFormat:
                 isinstance(p, dict) and p.get("name") for p in parsed_toml["package"]
             ):
                 return InputFormat.POETRY_LOCK
+        except tomllib.TOMLDecodeError:
+            return InputFormat.UNKNOWN
+
+    # 1b. Check for Cargo.toml (Rust TOML manifest with [package] or [dependencies])
+    if ("[package]" in content or "[dependencies]" in content or "[dev-dependencies]" in content or "[workspace]" in content) and "[[package]]" not in content:
+        try:
+            parsed_toml = tomllib.loads(content)
+            has_pkg = isinstance(parsed_toml.get("package"), dict) and bool(parsed_toml["package"].get("name"))
+            has_deps = any(
+                isinstance(parsed_toml.get(sec), dict)
+                for sec in ("dependencies", "dev-dependencies", "build-dependencies")
+            )
+            if has_pkg and (has_deps or "edition" in parsed_toml["package"]):
+                return InputFormat.CARGO_TOML
+            if has_deps:
+                return InputFormat.CARGO_TOML
         except tomllib.TOMLDecodeError:
             return InputFormat.UNKNOWN
 
@@ -131,6 +148,8 @@ def detect_format(raw_content: str, hint: str = "auto") -> InputFormat:
             "poetry_lock": InputFormat.POETRY_LOCK,
             "go_mod": InputFormat.GO_MOD,
             "go.mod": InputFormat.GO_MOD,
+            "cargo_toml": InputFormat.CARGO_TOML,
+            "cargo.toml": InputFormat.CARGO_TOML,
         }
         if hint.lower() in mapping:
             return mapping[hint.lower()]
@@ -148,6 +167,7 @@ def parse(raw_content: str, fmt: InputFormat) -> list[CanonicalComponent]:
         InputFormat.PACKAGE_LOCK_JSON: _parse_package_lock,
         InputFormat.POETRY_LOCK: _parse_poetry_lock,
         InputFormat.GO_MOD: _parse_go_mod,
+        InputFormat.CARGO_TOML: _parse_cargo_toml,
     }
     parser_fn = parsers.get(fmt)
     if not parser_fn:
@@ -933,11 +953,91 @@ def _parse_go_mod(raw: str) -> list[CanonicalComponent]:
     return components
 
 
+def _is_cargo_pinned(version: str) -> bool:
+    """Return True if a Cargo version requirement is strictly pinned (=1.2.3 or exact semver)."""
+    v = (version or "").strip()
+    if not v or v == "*":
+        return False
+    if v.startswith("="):
+        return bool(re.fullmatch(r"=\s*\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", v))
+    if v.startswith(("^", "~", ">", "<")):
+        return False
+    # Bare semver in Cargo.toml acts as caret requirement (^1.2.3), not strictly exact
+    return False
+
+
+def _parse_cargo_toml(raw: str) -> list[CanonicalComponent]:
+    """Parse Cargo.toml via Python 3.11 stdlib tomllib (direct dependencies only, no fabricated edges)."""
+    data = tomllib.loads(raw)
+    pkg_meta = data.get("package") if isinstance(data.get("package"), dict) else {}
+    root_name = str(pkg_meta.get("name") or "cargo-project").strip()
+    root_version = str(pkg_meta.get("version") or "").strip()
+    root_purl = _generate_purl("cargo", root_name, root_version)
+
+    root_comp = CanonicalComponent(
+        component_id=root_purl,
+        name=root_name,
+        version=root_version,
+        ecosystem="cargo",
+        purl=root_purl,
+        scope="root",
+        is_direct=True,
+        dependencies=[],
+    )
+    components: list[CanonicalComponent] = [root_comp]
+    seen_purls: set[str] = set()
+
+    sections = (
+        ("dependencies", "runtime"),
+        ("dev-dependencies", "development"),
+        ("build-dependencies", "development"),
+    )
+    for sec_name, scope in sections:
+        sec = data.get(sec_name)
+        if not isinstance(sec, dict):
+            continue
+        for dep_name, spec in sec.items():
+            clean_dep = str(dep_name).strip()
+            if not clean_dep:
+                continue
+            ver = ""
+            if isinstance(spec, str):
+                ver = spec.strip()
+            elif isinstance(spec, dict):
+                raw_pkg = spec.get("package")
+                if isinstance(raw_pkg, str) and raw_pkg.strip():
+                    clean_dep = raw_pkg.strip()
+                if isinstance(spec.get("version"), str):
+                    ver = spec["version"].strip()
+            is_pinned = _is_cargo_pinned(ver)
+            clean_ver = re.sub(r"^[><=!~^]+\s*", "", ver).strip() if ver else ""
+            purl = _generate_purl("cargo", clean_dep, clean_ver)
+            if purl in seen_purls:
+                continue
+            seen_purls.add(purl)
+            comp = CanonicalComponent(
+                component_id=purl,
+                name=clean_dep,
+                version=clean_ver,
+                ecosystem="cargo",
+                purl=purl,
+                scope=scope,
+                is_direct=True,
+                is_pinned=is_pinned,
+                dependencies=[],
+            )
+            components.append(comp)
+            if purl not in root_comp.dependencies:
+                root_comp.dependencies.append(purl)
+
+    return components
+
+
 # ---------- Helpers ----------
 
 def _generate_purl(ecosystem: str, name: str, version: str = "") -> str:
     """Generate a canonical Package URL (PEP 503 for PyPI, %40 encoding for scoped npm — ISS-40)."""
-    eco_map = {"npm": "npm", "pypi": "pypi", "maven": "maven", "golang": "golang"}
+    eco_map = {"npm": "npm", "pypi": "pypi", "maven": "maven", "golang": "golang", "cargo": "cargo"}
     purl_type = eco_map.get((ecosystem or "").lower(), (ecosystem or "generic").lower())
     clean_name = (name or "").strip()
     if purl_type == "pypi":

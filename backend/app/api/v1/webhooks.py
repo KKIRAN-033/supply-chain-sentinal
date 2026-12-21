@@ -40,6 +40,7 @@ _SUPPORTED_MANIFEST_FORMATS = frozenset(
         "package_lock_json",
         "poetry_lock",
         "go_mod",
+        "cargo_toml",
         "package_json",
         "requirements_txt",
     }
@@ -53,6 +54,7 @@ _MANIFEST_PRIORITY = {
     "package_lock_json": 2,
     "poetry_lock": 3,
     "go_mod": 3,
+    "cargo_toml": 4,
     "package_json": 4,
     "requirements_txt": 5,
 }
@@ -374,6 +376,8 @@ def _validate_fetched_manifest(
             return None, "MALFORMED_MANIFEST", "Fetched poetry.lock content does not match poetry.lock format."
         if hint_norm == "go_mod" and detected != InputFormat.GO_MOD:
             return None, "MALFORMED_MANIFEST", "Fetched go.mod content does not match go.mod format."
+        if hint_norm == "cargo_toml" and detected != InputFormat.CARGO_TOML:
+            return None, "MALFORMED_MANIFEST", "Fetched Cargo.toml content does not match Cargo.toml format."
         if hint_norm == "requirements_txt" and detected != InputFormat.REQUIREMENTS_TXT:
             return None, "MALFORMED_MANIFEST", "Fetched requirements file contains invalid dependency syntax."
 

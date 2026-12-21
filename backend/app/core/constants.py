@@ -61,6 +61,7 @@ class InputFormat(str, Enum):
     PACKAGE_LOCK_JSON = "package_lock_json"
     POETRY_LOCK = "poetry_lock"
     GO_MOD = "go_mod"
+    CARGO_TOML = "cargo_toml"
     UNKNOWN_JSON = "unknown_json"
     MALFORMED_JSON = "malformed_json"
     UNKNOWN = "unknown"
