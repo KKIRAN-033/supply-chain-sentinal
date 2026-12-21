@@ -17,6 +17,7 @@ paths = [
 regexTarget = "match"
 regexes = [
   '''YOUR_NVIDIA_API_KEY''',
+  '''postgresql://sentinel_user:secret_password@postgres:5432/sentinel_db''',
 ]
 
 [[allowlists]]
@@ -41,4 +42,17 @@ paths = [
 regexTarget = "match"
 regexes = [
   '''btok_123456789012345678901234''',
+]
+
+[[allowlists]]
+description = "Exact synthetic mock strings referenced inside .gitleaks.toml allowlist itself (historical git scan)"
+condition = "AND"
+paths = [
+  '''^\.gitleaks\.toml$''',
+]
+regexTarget = "match"
+regexes = [
+  '''btok_123456789012345678901234''',
+  '''nvapi-\(unit-test-token\|test-secret-123456\|invalid-secret-do-not-leak\|retry-key\|malformed-test\|eco-test\|sanitize-test\|blast-test\|aux-test\|endpoint-e2e-test\|telemetry-secret-999\|secret-must-not-leak-status\|vercheck-test\|lod-agg-test\|conflict-test\|top-secret-must-redact\|should-not-be-called\)''',
+  '''ghp_\(scs_authoritative_123\|central_settings_private_token_111\|stale_raw_env_must_not_be_used\|stale_gh_env_must_not_be_used\|raw_env_should_not_bypass_settings\|invalid_secret_value_must_not_leak_777\|ghsa_secret_token_456\|secret_unit_test_token\|ultra_secret_webhook_token_987654\|settings_token_consistent_123\|secret_should_not_be_exposed_999\)''',
 ]
