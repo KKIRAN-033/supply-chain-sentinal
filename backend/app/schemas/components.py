@@ -8,6 +8,8 @@ class CanonicalComponent(BaseModel):
     component_id: str = ""
     name: str
     version: str = ""
+    version_requirement: str = ""
+    resolved_version: Optional[str] = None
     ecosystem: str = ""
     purl: str = ""
     scope: str = "runtime"

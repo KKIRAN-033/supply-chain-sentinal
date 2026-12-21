@@ -185,6 +185,38 @@ async def correlation_id_middleware(request: Request, call_next):
     return response
 
 
+# 6. Pre-parse Request Body Size Guard (P0-09)
+@app.middleware("http")
+async def body_size_limit_middleware(request: Request, call_next):
+    """Reject oversized upload bodies before FastAPI buffers/parses JSON."""
+    if request.method in ("POST", "PUT", "PATCH"):
+        path = request.url.path or ""
+        if path.startswith("/api/v1/webhooks/"):
+            max_bytes = 1 * 1024 * 1024  # 1 MiB webhook cap
+        else:
+            max_bytes = max(1, int(settings.MAX_UPLOAD_SIZE_MB)) * 1024 * 1024 + (1 * 1024 * 1024)
+        cl_header = request.headers.get("content-length")
+        if cl_header:
+            try:
+                content_length = int(cl_header)
+            except ValueError:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": {"code": "INVALID_CONTENT_LENGTH", "message": "Invalid Content-Length header."}},
+                )
+            if content_length > max_bytes:
+                return JSONResponse(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    content={
+                        "detail": {
+                            "code": "UPLOAD_TOO_LARGE",
+                            "message": f"Request body exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).",
+                        }
+                    },
+                )
+    return await call_next(request)
+
+
 # 6. Global Production Exception Handler
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
