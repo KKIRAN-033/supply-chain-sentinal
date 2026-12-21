@@ -1,6 +1,7 @@
 """SQLAlchemy engine, session factory, and cross-dialect schema initialization."""
 import logging
 import os
+import re
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
@@ -14,6 +15,16 @@ logger = logging.getLogger(__name__)
 
 class Base(DeclarativeBase):
     pass
+
+
+_SAFE_SQL_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_sql_ident(name: str) -> str:
+    """Validate internal DDL/schema identifiers before formatting into SQL."""
+    if not name or not _SAFE_SQL_IDENT.match(name):
+        raise ValueError(f"Unsafe SQL identifier rejected: {name!r}")
+    return name
 
 
 def _is_sqlite_url(url: str) -> bool:
@@ -85,9 +96,13 @@ def _ensure_column(target_engine: Engine, table: str, column: str, ddl_type: str
         return
     existing_cols = {col["name"] for col in inspector.get_columns(table)}
     if column not in existing_cols:
+        safe_table = _validate_sql_ident(table)
+        safe_column = _validate_sql_ident(column)
         with target_engine.begin() as conn:
-            conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {ddl_type}'))  # nosec B608 - static internal DDL only
-        logger.info(f"Migrated schema: added column {table}.{column}")
+            conn.execute(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                text(f'ALTER TABLE "{safe_table}" ADD COLUMN "{safe_column}" {ddl_type}')  # nosec B608 - static internal DDL only
+            )
+        logger.info(f"Migrated schema: added column {safe_table}.{safe_column}")
 
 
 def _ensure_index(target_engine: Engine, table: str, column: str, index_name: str) -> None:
@@ -100,9 +115,14 @@ def _ensure_index(target_engine: Engine, table: str, column: str, index_name: st
         return
     existing_indexes = {idx["name"] for idx in inspector.get_indexes(table)}
     if index_name not in existing_indexes:
+        safe_table = _validate_sql_ident(table)
+        safe_column = _validate_sql_ident(column)
+        safe_index = _validate_sql_ident(index_name)
         with target_engine.begin() as conn:
-            conn.execute(text(f'CREATE INDEX IF NOT EXISTS "{index_name}" ON "{table}" ("{column}")'))  # nosec B608 - static internal DDL only
-        logger.info(f"Migrated schema: ensured index {index_name} on {table}.{column}")
+            conn.execute(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                text(f'CREATE INDEX IF NOT EXISTS "{safe_index}" ON "{safe_table}" ("{safe_column}")')  # nosec B608 - static internal DDL only
+            )
+        logger.info(f"Migrated schema: ensured index {safe_index} on {safe_table}.{safe_column}")
 
 
 def init_db(target_engine: Engine = None):
@@ -186,19 +206,24 @@ def _reconcile_foreign_key_consistency(target_engine: Engine) -> list[dict]:
                 if col_name not in existing_cols or ref_table not in existing_tables:
                     continue
 
+                safe_table = _validate_sql_ident(table.name)
+                safe_col = _validate_sql_ident(col_name)
+                safe_ref_table = _validate_sql_ident(ref_table)
+                safe_ref_col = _validate_sql_ident(ref_col)
+
                 dangling_rows = conn.execute(
-                    text(  # nosec B608 - ORM Base.metadata table/column identifiers only
-                        f'SELECT rowid AS _rid, "{col_name}" AS _bad_val '
-                        f'FROM "{table.name}" '
-                        f'WHERE "{col_name}" IS NOT NULL '
-                        f'AND "{col_name}" NOT IN (SELECT "{ref_col}" FROM "{ref_table}")'
+                    text(  # nosec B608 - ORM Base.metadata table/column identifiers only # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                        f'SELECT rowid AS _rid, "{safe_col}" AS _bad_val '
+                        f'FROM "{safe_table}" '
+                        f'WHERE "{safe_col}" IS NOT NULL '
+                        f'AND "{safe_col}" NOT IN (SELECT "{safe_ref_col}" FROM "{safe_ref_table}")'
                     )
                     if target_engine.dialect.name == "sqlite"
-                    else text(  # nosec B608 - ORM Base.metadata table/column identifiers only
-                        f'SELECT "{col_name}" AS _bad_val '
-                        f'FROM "{table.name}" '
-                        f'WHERE "{col_name}" IS NOT NULL '
-                        f'AND "{col_name}" NOT IN (SELECT "{ref_col}" FROM "{ref_table}")'
+                    else text(  # nosec B608 - ORM Base.metadata table/column identifiers only # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                        f'SELECT "{safe_col}" AS _bad_val '
+                        f'FROM "{safe_table}" '
+                        f'WHERE "{safe_col}" IS NOT NULL '
+                        f'AND "{safe_col}" NOT IN (SELECT "{safe_ref_col}" FROM "{safe_ref_table}")'
                     )
                 ).fetchall()
 
@@ -219,10 +244,10 @@ def _reconcile_foreign_key_consistency(target_engine: Engine) -> list[dict]:
                         sample_vals,
                     )
                     conn.execute(
-                        text(  # nosec B608 - ORM Base.metadata table/column identifiers only
-                            f'UPDATE "{table.name}" SET "{col_name}" = NULL '
-                            f'WHERE "{col_name}" IS NOT NULL '
-                            f'AND "{col_name}" NOT IN (SELECT "{ref_col}" FROM "{ref_table}")'
+                        text(  # nosec B608 - ORM Base.metadata table/column identifiers only # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+                            f'UPDATE "{safe_table}" SET "{safe_col}" = NULL '
+                            f'WHERE "{safe_col}" IS NOT NULL '
+                            f'AND "{safe_col}" NOT IN (SELECT "{safe_ref_col}" FROM "{safe_ref_table}")'
                         )
                     )
                     reconciled.append(
@@ -407,9 +432,13 @@ def _ensure_postgres_column_default(target_engine: Engine, table: str, column: s
     col_info = cols.get(column)
     if not col_info or col_info.get("default") is not None:
         return
+    safe_table = _validate_sql_ident(table)
+    safe_column = _validate_sql_ident(column)
     with target_engine.begin() as conn:
-        conn.execute(text(f'ALTER TABLE "{table}" ALTER COLUMN "{column}" SET DEFAULT {default_expr}'))  # nosec B608 - static internal DDL only
-    logger.info(f"Migrated schema: set PostgreSQL DEFAULT {default_expr} on {table}.{column}")
+        conn.execute(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
+            text(f'ALTER TABLE "{safe_table}" ALTER COLUMN "{safe_column}" SET DEFAULT {default_expr}')  # nosec B608 - static internal DDL only
+        )
+    logger.info(f"Migrated schema: set PostgreSQL DEFAULT {default_expr} on {safe_table}.{safe_column}")
 
 
 def _ensure_postgres_unique_indexes(target_engine: Engine) -> None:

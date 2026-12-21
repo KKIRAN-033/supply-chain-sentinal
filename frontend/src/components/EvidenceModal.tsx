@@ -179,7 +179,7 @@ export default function EvidenceModal({ finding, onClose }: EvidenceModalProps) 
                           key={idx}
                           href={ref.trim()}
                           target="_blank"
-                          rel="noreferrer"
+                          rel="noopener noreferrer"
                           className="text-sentinel-accent hover:underline block truncate"
                         >
                           🔗 {ref}

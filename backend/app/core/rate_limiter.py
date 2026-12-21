@@ -88,7 +88,7 @@ def _get_statements(dialect_name: str) -> tuple[object, object]:
     set_clause, where_clause = _bucket_mutation_clauses(float_type)
 
     # nosec B608 - float_type is a closed constant literal; all request fields use bound SQL parameters.
-    update_unexpired_stmt = text(
+    update_unexpired_stmt = text(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
         f"""
         UPDATE rate_limit_buckets
         SET {set_clause}
@@ -100,7 +100,7 @@ def _get_statements(dialect_name: str) -> tuple[object, object]:
     )
 
     # nosec B608 - float_type is a closed constant literal; all request fields use bound SQL parameters.
-    upsert_stmt = text(
+    upsert_stmt = text(  # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text, python.lang.security.audit.formatted-sql-query.formatted-sql-query
         f"""
         INSERT INTO rate_limit_buckets (
             bucket_key, scope, client_ip, window_start, curr_count,
