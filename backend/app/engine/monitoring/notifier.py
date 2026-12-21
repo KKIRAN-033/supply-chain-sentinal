@@ -21,6 +21,8 @@ from app.engine.intelligence.http_client import create_pinned_http_client, valid
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MIN_SEVERITY = "HIGH"
+
 _SEVERITY_RANK = {
     "UNKNOWN": 0,
     "LOW": 1,
@@ -57,13 +59,13 @@ def _resolve_org_notification_config(db: Session, org_id: str) -> dict:
             "enabled": True,
             "webhook_url": webhook_url,
             "smtp_to": smtp_to,
-            "min_severity": (org_setting.min_severity or "HIGH").upper(),
+            "min_severity": (org_setting.min_severity or DEFAULT_MIN_SEVERITY).upper(),
         }
     return {
         "enabled": True,
         "webhook_url": _cfg("SCS_ALERT_WEBHOOK_URL", "ALERT_WEBHOOK_URL"),
         "smtp_to": _cfg("SCS_ALERT_EMAIL_TO", "ALERT_EMAIL_TO"),
-        "min_severity": "LOW",
+        "min_severity": DEFAULT_MIN_SEVERITY,
     }
 
 
@@ -277,3 +279,23 @@ def recover_and_retry_notifications(
         "retried": len(candidates),
         "results": counts,
     }
+
+
+def requeue_skipped_notifications(db: Session, org_id: str) -> int:
+    """Reset SKIPPED_UNCONFIGURED / SKIPPED_FILTERED OPEN alerts back to PENDING after org config change."""
+    res = db.execute(
+        update(Alert)
+        .where(
+            Alert.organization_id == org_id,
+            Alert.status == "OPEN",
+            Alert.notification_status.in_(("SKIPPED_UNCONFIGURED", "SKIPPED_FILTERED")),
+        )
+        .values(
+            notification_status="PENDING",
+            notification_attempts=0,
+            notification_error=None,
+            updated_at=utc_now(),
+        )
+    )
+    db.commit()
+    return int(res.rowcount or 0)

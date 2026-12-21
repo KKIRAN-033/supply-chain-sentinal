@@ -921,6 +921,73 @@ def create_scan_job(
     return job
 
 
+def create_scan_with_job(
+    db: Session,
+    project_id: str,
+    raw_content: str,
+    *,
+    input_format: str = None,
+    ecosystem: str = None,
+    source: str = "upload",
+    sbom_hash: str = None,
+    created_by: Optional[str] = None,
+    provenance: Optional[dict] = None,
+    max_attempts: int = 3,
+    org_id: Optional[str] = None,
+    audit_action: str = "scan_started",
+    audit_details: Optional[dict] = None,
+) -> tuple[Scan, ScanJob]:
+    """Atomically persist Scan, ScanJob, and AuditLog in a single DB transaction (P0-03)."""
+    scan = Scan(
+        id=generate_id("scn"),
+        project_id=project_id,
+        created_by=created_by,
+        input_format=input_format,
+        input_ecosystem=ecosystem,
+        source=source,
+        sbom_hash=sbom_hash,
+        provenance=provenance,
+    )
+    job = ScanJob(
+        id=generate_id("job"),
+        scan_id=scan.id,
+        project_id=project_id,
+        status="QUEUED",
+        raw_content=raw_content,
+        attempts=0,
+        max_attempts=max_attempts,
+        lease_generation=0,
+    )
+    audit_entry = None
+    if audit_action:
+        audit_entry = AuditLog(
+            id=generate_id("aud"),
+            organization_id=org_id,
+            user_id=created_by,
+            action=audit_action,
+            resource_type="scan",
+            resource_id=scan.id,
+            details=audit_details or {
+                "project_id": project_id,
+                "input_type": input_format or "auto",
+                "sbom_hash": sbom_hash,
+            },
+        )
+    try:
+        db.add(scan)
+        db.flush()
+        db.add(job)
+        if audit_entry is not None:
+            db.add(audit_entry)
+        db.commit()
+        db.refresh(scan)
+        db.refresh(job)
+        return scan, job
+    except Exception:
+        db.rollback()
+        raise
+
+
 def get_scan_job_by_scan_id(db: Session, scan_id: str) -> Optional[ScanJob]:
     return db.query(ScanJob).filter(ScanJob.scan_id == scan_id).first()
 

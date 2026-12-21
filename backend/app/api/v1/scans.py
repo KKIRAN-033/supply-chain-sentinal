@@ -108,37 +108,24 @@ def create_scan(
     safe_manifest_path = _sanitize_manifest_path(getattr(req, "manifest_path", None))
     initial_provenance = {"manifest_path": safe_manifest_path} if safe_manifest_path else None
 
-    scan = repo.create_scan(
+    scan, _job = repo.create_scan_with_job(
         db,
         project_id,
+        raw_content=req.raw_content,
         input_format=req.input_type if req.input_type != "auto" else None,
         ecosystem=req.ecosystem,
         source=req.source,
         sbom_hash=sbom_hash,
         created_by=principal["id"],
         provenance=initial_provenance,
-    )
-
-    repo.create_scan_job(
-        db,
-        scan_id=scan.id,
-        project_id=project_id,
-        raw_content=req.raw_content,
         max_attempts=settings.SCAN_JOB_MAX_ATTEMPTS,
-    )
-
-    repo.save_audit_event(
-        db,
-        "scan_started",
-        "scan",
-        scan.id,
-        {
+        org_id=project.organization_id,
+        audit_action="scan_started",
+        audit_details={
             "project_id": project_id,
             "input_type": req.input_type,
             "sbom_hash": sbom_hash,
         },
-        org_id=project.organization_id,
-        user_id=principal["id"],
     )
 
     background_tasks.add_task(execute_scan_job, scan.id)

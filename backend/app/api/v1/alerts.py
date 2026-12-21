@@ -9,11 +9,20 @@ from app.core.security import assert_org_access, generate_id, get_current_princi
 from app.db.base import get_db
 from app.db.models import Alert, NotificationSetting
 from app.engine.intelligence.http_client import validate_intelligence_url
+from app.engine.monitoring.notifier import (
+    DEFAULT_MIN_SEVERITY,
+    dispatch_alert_notification,
+    requeue_skipped_notifications,
+)
+from app.db import repositories as repo
 
 router = APIRouter(prefix="/alerts", tags=["alerts"])
 
 _VALID_ALERT_STATUSES = {"OPEN", "ACKNOWLEDGED", "RESOLVED"}
 _VALID_MIN_SEVERITIES = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
+import re as _re
+
+_SIMPLE_EMAIL_RE = _re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 
 
 class AlertStatusUpdateRequest(BaseModel):
@@ -24,28 +33,45 @@ class NotificationSettingsRequest(BaseModel):
     enabled: bool = True
     email_recipients: Optional[str] = None
     webhook_url: Optional[str] = None
-    min_severity: str = "HIGH"
+    min_severity: str = DEFAULT_MIN_SEVERITY
     notify_fix_available: bool = True
 
 
-def _serialize_notification_settings(row: Optional[NotificationSetting], org_id: str) -> dict:
+def _mask_email(email: str) -> str:
+    local, _, domain = email.partition("@")
+    if not domain:
+        return "***"
+    prefix = local[:1] if local else ""
+    return f"{prefix}***@{domain}"
+
+
+def _serialize_notification_settings(
+    row: Optional[NotificationSetting],
+    org_id: str,
+    *,
+    include_destinations: bool = False,
+) -> dict:
     if row is None:
         return {
             "organization_id": org_id,
             "enabled": True,
             "email_recipients": "",
             "webhook_url": "",
-            "min_severity": "HIGH",
+            "webhook_configured": False,
+            "min_severity": DEFAULT_MIN_SEVERITY,
             "notify_fix_available": True,
             "updated_at": None,
             "configured": False,
         }
+    raw_emails = [e.strip() for e in (row.email_recipients or "").split(",") if e.strip()]
+    masked_emails = ", ".join(_mask_email(e) for e in raw_emails)
     return {
         "organization_id": row.organization_id,
         "enabled": bool(row.enabled),
-        "email_recipients": row.email_recipients or "",
-        "webhook_url": row.webhook_url or "",
-        "min_severity": (row.min_severity or "HIGH").upper(),
+        "email_recipients": (row.email_recipients or "") if include_destinations else masked_emails,
+        "webhook_url": "" if not include_destinations else (row.webhook_url or ""),
+        "webhook_configured": bool(row.webhook_url),
+        "min_severity": (row.min_severity or DEFAULT_MIN_SEVERITY).upper(),
         "notify_fix_available": bool(row.notify_fix_available),
         "updated_at": str(row.updated_at) if row.updated_at else None,
         "configured": True,
@@ -57,21 +83,22 @@ def get_notification_settings(
     principal: dict = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    """Fetch organization-scoped alert notification preferences."""
+    """Fetch organization-scoped alert notification preferences (raw destinations admin-only)."""
     org_id = principal["organization_id"]
+    is_admin = (principal.get("role") or "").lower() == "admin"
     row = db.query(NotificationSetting).filter(NotificationSetting.organization_id == org_id).first()
-    return _serialize_notification_settings(row, org_id)
+    return _serialize_notification_settings(row, org_id, include_destinations=is_admin)
 
 
 @router.put("/settings")
 def update_notification_settings(
     req: NotificationSettingsRequest,
-    principal: dict = Depends(require_roles("admin", "analyst")),
+    principal: dict = Depends(require_roles("admin")),
     db: Session = Depends(get_db),
 ):
-    """Create or update organization-scoped alert notification preferences."""
+    """Create or update organization-scoped alert notification preferences (admin-only)."""
     org_id = principal["organization_id"]
-    min_sev = (req.min_severity or "HIGH").strip().upper()
+    min_sev = (req.min_severity or DEFAULT_MIN_SEVERITY).strip().upper()
     if min_sev not in _VALID_MIN_SEVERITIES:
         raise HTTPException(
             status_code=422,
@@ -82,6 +109,11 @@ def update_notification_settings(
         )
     webhook_clean = (req.webhook_url or "").strip()
     if webhook_clean:
+        if len(webhook_clean) > 2048:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "INVALID_WEBHOOK_URL", "message": "Webhook URL exceeds maximum length."},
+            )
         try:
             webhook_clean = validate_intelligence_url(webhook_clean)
         except Exception as exc:
@@ -89,7 +121,19 @@ def update_notification_settings(
                 status_code=422,
                 detail={"code": "INVALID_WEBHOOK_URL", "message": f"Invalid or disallowed webhook URL: {exc}"},
             )
-    emails_clean = ", ".join(e.strip() for e in (req.email_recipients or "").split(",") if e.strip())
+    raw_email_list = [e.strip() for e in (req.email_recipients or "").split(",") if e.strip()]
+    if len(raw_email_list) > 25:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_EMAIL_RECIPIENTS", "message": "At most 25 email recipients are allowed."},
+        )
+    for addr in raw_email_list:
+        if len(addr) > 254 or any(ch in addr for ch in ("\r", "\n")) or not _SIMPLE_EMAIL_RE.match(addr):
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "INVALID_EMAIL_RECIPIENTS", "message": "One or more email recipient addresses are invalid."},
+            )
+    emails_clean = ", ".join(raw_email_list)
 
     row = db.query(NotificationSetting).filter(NotificationSetting.organization_id == org_id).first()
     now = utc_now()
@@ -114,7 +158,26 @@ def update_notification_settings(
         row.updated_at = now
     db.commit()
     db.refresh(row)
-    return _serialize_notification_settings(row, org_id)
+
+    repo.save_audit_event(
+        db,
+        "notification_settings_updated",
+        "notification_setting",
+        row.id,
+        {
+            "enabled": bool(row.enabled),
+            "min_severity": row.min_severity,
+            "notify_fix_available": bool(row.notify_fix_available),
+            "webhook_configured": bool(row.webhook_url),
+            "recipient_count": len(raw_email_list),
+        },
+        org_id=org_id,
+        user_id=principal["id"],
+    )
+    if row.enabled and (row.webhook_url or row.email_recipients):
+        requeue_skipped_notifications(db, org_id)
+
+    return _serialize_notification_settings(row, org_id, include_destinations=True)
 
 
 @router.post("/match-now")
@@ -199,3 +262,26 @@ def update_alert_status(
     db.commit()
     db.refresh(alert)
     return _serialize_alert(alert)
+
+
+@router.post("/{alert_id}/retry-notification")
+def retry_alert_notification(
+    alert_id: str,
+    principal: dict = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    """Manually requeue and dispatch notification for an alert in the caller's organization (admin-only)."""
+    alert = db.query(Alert).filter(Alert.id == alert_id).first()
+    if not alert:
+        raise HTTPException(status_code=404, detail={"code": "ALERT_NOT_FOUND", "message": "Alert not found"})
+    assert_org_access(principal, alert.organization_id)
+    if alert.notification_status == "SENT":
+        return {"alert_id": alert.id, "notification_status": "SENT", "retried": False}
+    alert.notification_status = "PENDING"
+    alert.notification_attempts = 0
+    alert.notification_error = None
+    alert.updated_at = utc_now()
+    db.commit()
+    status = dispatch_alert_notification(db, alert)
+    db.refresh(alert)
+    return {"alert_id": alert.id, "notification_status": status, "retried": True}

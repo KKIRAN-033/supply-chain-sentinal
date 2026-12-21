@@ -259,6 +259,7 @@ def readiness():
     checks = {
         "database": False,
         "storage": False,
+        "queue_metrics": False,
     }
     queue_metrics = {
         "queued_jobs": 0,
@@ -277,8 +278,9 @@ def readiness():
             queue_metrics["queued_jobs"] = db.query(ScanJob).filter(ScanJob.status == "QUEUED").count()
             queue_metrics["running_jobs"] = db.query(ScanJob).filter(ScanJob.status == "RUNNING").count()
             queue_metrics["failed_jobs"] = db.query(ScanJob).filter(ScanJob.status == "FAILED").count()
+            checks["queue_metrics"] = True
         except Exception as qe:
-            logger.warning("Readiness queue metric probe skipped (%s)", type(qe).__name__)
+            logger.warning("Readiness queue metric probe failed (%s)", type(qe).__name__)
     except Exception as e:
         logger.error("Readiness DB probe failed (%s)", type(e).__name__)
     finally:
@@ -293,15 +295,21 @@ def readiness():
         logger.error("Readiness storage probe failed (%s)", type(e).__name__)
 
     worker_status = scan_worker.get_status()
+    worker_alive = bool(worker_status.get("worker_alive"))
+    intel_alive = bool(worker_status.get("intel_scheduler_alive"))
+    # Fail readiness if background worker is mandatory and was started (lifespan ran) but has died
+    if settings.ENABLE_BACKGROUND_WORKER and worker_status.get("started_at") is not None:
+        checks["worker"] = worker_alive
+
     all_ready = all(checks.values())
     status_code = status.HTTP_200_OK if all_ready else status.HTTP_503_SERVICE_UNAVAILABLE
 
     payload = {
         "status": "ready" if all_ready else "not_ready",
         "checks": checks,
-        "worker_alive": bool(worker_status.get("worker_alive")),
-        "intel_scheduler_alive": bool(worker_status.get("intel_scheduler_alive")),
-        "queue": queue_metrics,
+        "worker_alive": worker_alive,
+        "intel_scheduler_alive": intel_alive,
+        "queue": queue_metrics if checks["queue_metrics"] else None,
     }
     if (settings.ENVIRONMENT or "").lower() != "production":
         payload["database_backend"] = (
