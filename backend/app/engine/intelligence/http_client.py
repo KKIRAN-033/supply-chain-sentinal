@@ -27,7 +27,7 @@ _DISALLOWED_HOSTNAMES = frozenset({
     "localhost",
     "127.0.0.1",
     "::1",
-    "0.0.0.0",
+    "0.0.0.0",  # nosec B104 (SSRF denylist entry, not a socket bind)
     "::",
     "169.254.169.254",
     "metadata.google.internal",
