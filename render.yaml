@@ -10,7 +10,7 @@ services:
     plan: starter
     branch: main
     buildCommand: cd backend && pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: cd backend && python -m app.db.init_schema && SCS_SKIP_STARTUP_INIT_DB=1 uvicorn main:app --host 0.0.0.0 --port $PORT --workers 2
+    startCommand: cd backend && python -m app.db.init_schema && SCS_SKIP_STARTUP_INIT_DB=1 uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1
     healthCheckPath: /health/ready
     autoDeployTrigger: commit
     envVars:
@@ -56,3 +56,42 @@ services:
         value: true
       - key: SCS_OSV_TIMEOUT_SECONDS
         value: 2.0
+      - key: SCS_ENABLE_INTELLIGENCE_SCHEDULER
+        value: true
+      - key: SCS_ENABLE_SCHEDULED_RESCANS
+        value: true
+      - key: SCS_FRONTEND_URL
+        sync: false
+      - key: SCS_ALERT_WEBHOOK_URL
+        sync: false
+      - key: SCS_SMTP_HOST
+        sync: false
+      - key: SCS_SMTP_PORT
+        value: 587
+      - key: SCS_SMTP_USER
+        sync: false
+      - key: SCS_SMTP_PASSWORD
+        sync: false
+      - key: SCS_SMTP_USE_TLS
+        value: true
+      - key: SCS_ALERT_EMAIL_FROM
+        sync: false
+      - key: SCS_ALERT_EMAIL_TO
+        sync: false
+      - key: SCS_ALERT_NOTIFICATION_MAX_ATTEMPTS
+        value: 3
+      - key: SCS_ALERT_SENDING_STALE_SECONDS
+        value: 300
+
+# Optional standalone Render Cron Job (uncomment ONLY when offloading scheduled monitoring
+# out of the web service, and set SCS_ENABLE_INTELLIGENCE_SCHEDULER=false and
+# SCS_ENABLE_SCHEDULED_RESCANS=false on sentinel-backend):
+#   - type: cron
+#     name: sentinel-monitoring-cron
+#     runtime: python
+#     region: singapore
+#     plan: starter
+#     branch: main
+#     schedule: "*/15 * * * *"
+#     buildCommand: cd backend && pip install --upgrade pip && pip install -r requirements.txt
+#     startCommand: cd backend && python -m app.engine.cron_runner
