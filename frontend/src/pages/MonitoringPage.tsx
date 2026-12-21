@@ -7,6 +7,7 @@ export default function MonitoringPage() {
   const [status, setStatus] = useState<any | null>(null);
   const [aiStatus, setAiStatus] = useState<any | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [matching, setMatching] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const canMutate = (() => {
@@ -42,7 +43,23 @@ export default function MonitoringPage() {
     };
     window.addEventListener('storage', handleStorage);
     window.addEventListener('sentinel:project-change', handleCustomChange);
-    return () => {
+    const handleMatchNow = async () => {
+    setMatching(true);
+    setSyncNotice(null);
+    try {
+      const res = await api.matchAdvisoriesNow();
+      setSyncNotice(
+        `Advisory match complete: ${res.matched ?? 0} matched, ${res.created ?? 0} new alert(s), ${res.deduplicated ?? 0} deduplicated.`
+      );
+      if (selectedProjectId) loadMonitoring(selectedProjectId);
+    } catch (err: any) {
+      setSyncNotice(`Match error: ${err?.message || 'Unauthorized or unavailable'}`);
+    } finally {
+      setMatching(false);
+    }
+  };
+
+  return () => {
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener('sentinel:project-change', handleCustomChange);
     };
@@ -90,6 +107,22 @@ export default function MonitoringPage() {
       setSyncNotice(`Sync request error: ${err?.message || 'Unauthorized or unavailable'}`);
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleMatchNow = async () => {
+    setMatching(true);
+    setSyncNotice(null);
+    try {
+      const res = await api.matchAdvisoriesNow();
+      setSyncNotice(
+        `Advisory match complete: ${res.matched ?? 0} matched, ${res.created ?? 0} new alert(s), ${res.deduplicated ?? 0} deduplicated.`
+      );
+      if (selectedProjectId) loadMonitoring(selectedProjectId);
+    } catch (err: any) {
+      setSyncNotice(`Match error: ${err?.message || 'Unauthorized or unavailable'}`);
+    } finally {
+      setMatching(false);
     }
   };
 
@@ -194,8 +227,17 @@ export default function MonitoringPage() {
                   Upstream publication vs. local application fetch timestamps (OSV.dev, GHSA, NVD 2.0, CISA KEV, CVE CNA)
                 </p>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 {syncNotice && <span className="text-xs text-gray-300 font-mono">{syncNotice}</span>}
+                {canMutate && (
+                  <button
+                    onClick={handleMatchNow}
+                    disabled={matching}
+                    className="px-3 py-1.5 rounded-lg bg-sentinel-surface hover:bg-sentinel-card border border-sentinel-border text-xs font-semibold text-gray-200 whitespace-nowrap"
+                  >
+                    {matching ? 'Matching...' : '🔔 Match Projects Now'}
+                  </button>
+                )}
                 {canMutate && (
                   <button
                     onClick={handleManualSync}
@@ -266,7 +308,23 @@ export default function MonitoringPage() {
                   } else {
                     details = evt.details;
                   }
-                  return (
+                  const handleMatchNow = async () => {
+    setMatching(true);
+    setSyncNotice(null);
+    try {
+      const res = await api.matchAdvisoriesNow();
+      setSyncNotice(
+        `Advisory match complete: ${res.matched ?? 0} matched, ${res.created ?? 0} new alert(s), ${res.deduplicated ?? 0} deduplicated.`
+      );
+      if (selectedProjectId) loadMonitoring(selectedProjectId);
+    } catch (err: any) {
+      setSyncNotice(`Match error: ${err?.message || 'Unauthorized or unavailable'}`);
+    } finally {
+      setMatching(false);
+    }
+  };
+
+  return (
                     <div key={idx} className="p-4 hover:bg-sentinel-card/40 transition-colors flex items-start justify-between gap-4">
                       <div className="space-y-1">
                         <div className="flex items-center gap-2">

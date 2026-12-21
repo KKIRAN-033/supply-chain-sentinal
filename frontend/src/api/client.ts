@@ -147,9 +147,16 @@ export const api = {
   listAuditLogs: (orgId?: string, limit: number = 100, projectId?: string) =>
     request<any[]>(`/audit-logs?limit=${limit}${orgId ? `&org_id=${encodeURIComponent(orgId)}` : ''}${projectId ? `&project_id=${encodeURIComponent(projectId)}` : ''}`),
 
-  // What-If Simulator
-  simulateRemediation: (scanId: string, data: { action: string; component_purl: string; target_version?: string }) =>
-    request<any>(`/scans/${scanId}/simulate`, { method: 'POST', body: JSON.stringify(data) }),
+  // What-If Simulator (single or batch actions)
+  simulateRemediation: (
+    scanId: string,
+    data: {
+      action?: string;
+      component_purl?: string;
+      target_version?: string;
+      actions?: { action: string; component_purl: string; target_version?: string }[];
+    }
+  ) => request<any>(`/scans/${scanId}/simulate`, { method: 'POST', body: JSON.stringify(data) }),
 
   // Attack Paths
   getAttackPaths: (scanId: string) =>
@@ -174,6 +181,15 @@ export const api = {
   },
   updateAlertStatus: (alertId: string, status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED') =>
     request<any>(`/alerts/${encodeURIComponent(alertId)}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
+  getNotificationSettings: () => request<any>('/alerts/settings'),
+  updateNotificationSettings: (data: {
+    enabled: boolean;
+    email_recipients: string;
+    webhook_url: string;
+    min_severity: string;
+    notify_fix_available: boolean;
+  }) => request<any>('/alerts/settings', { method: 'PUT', body: JSON.stringify(data) }),
+  matchAdvisoriesNow: () => request<any>('/alerts/match-now', { method: 'POST' }),
 
   // Vulnerability Intelligence
   getIntelligenceStatus: () => request<any>('/intelligence/status'),

@@ -495,10 +495,17 @@ def get_scan_raw(
 # ==============================================================================
 
 
-class SimulateRequest(BaseModel):
+class SimulateActionItem(BaseModel):
     action: str  # upgrade, remove, replace
     component_purl: str
     target_version: Optional[str] = None
+
+
+class SimulateRequest(BaseModel):
+    action: Optional[str] = None  # upgrade, remove, replace (single-action mode)
+    component_purl: Optional[str] = None
+    target_version: Optional[str] = None
+    actions: Optional[list[SimulateActionItem]] = None  # optional batch mode
 
 
 @router.get("/audit-logs")
@@ -561,6 +568,243 @@ def simulate_remediation(
     comp_by_purl = {c.purl: c for c in components if c.purl}
     comp_by_name = {c.name.lower(): c for c in components if c.name}
     orig_score = scan.overall_score or 0.0
+
+    # Normalize into a list of actions so single-action and batch simulation share one deterministic engine
+    if req.actions and len(req.actions) > 0:
+        action_list = list(req.actions)
+    elif req.action and req.component_purl:
+        action_list = [
+            SimulateActionItem(
+                action=req.action,
+                component_purl=req.component_purl,
+                target_version=req.target_version,
+            )
+        ]
+    else:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_SIMULATION_REQUEST",
+                "message": "Provide either (action + component_purl) or a non-empty actions list.",
+            },
+        )
+
+    # Batch mode: apply multiple hypothetical actions together over the same scan snapshot
+    if len(action_list) > 1 or (req.actions and len(req.actions) > 0):
+        from app.engine.policy.policy_engine import evaluate_policy
+
+        remaining_batch = list(findings)
+        mitigated_batch = []
+        unmitigated_batch = []
+        batch_warnings: list[dict] = []
+        dep_graph_batch = DependencyGraph()
+        children_by_parent_b: dict[str, list[str]] = {}
+        for d in deps:
+            children_by_parent_b.setdefault(d.parent_purl, []).append(d.child_purl)
+        canon_b = [
+            CanonicalComponent(
+                component_id=c.purl,
+                name=c.name,
+                version=c.version or "",
+                ecosystem=c.ecosystem or "",
+                purl=c.purl,
+                scope=c.scope or "runtime",
+                is_direct=bool(c.is_direct),
+                is_pinned=c.is_pinned,
+                dependencies=children_by_parent_b.get(c.purl, []),
+            )
+            for c in components
+            if c.purl
+        ]
+        if canon_b:
+            dep_graph_batch.build_from_components(canon_b)
+        sim_graph_batch = dep_graph_batch
+        removed_purls_all: set[str] = set()
+
+        for item in action_list:
+            tq = (item.component_purl or "").strip()
+            act = (item.action or "").strip().lower()
+            if act not in ("upgrade", "remove", "replace"):
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "INVALID_SIMULATION_ACTION", "message": "Action must be one of: upgrade, remove, replace"},
+                )
+            if tq in comp_by_purl or tq.startswith("pkg:"):
+                matched_f = [f for f in remaining_batch if f.component_purl == tq]
+            else:
+                matched_p = {c.purl for c in components if c.name and c.name.lower() == tq.lower()}
+                matched_f = [
+                    f for f in remaining_batch
+                    if f.component_purl in matched_p or (f.component_name and f.component_name.lower() == tq.lower())
+                ]
+            matched_ids = {f.id for f in matched_f}
+            if act == "remove":
+                tp = {f.component_purl for f in matched_f if f.component_purl}
+                if tq in comp_by_purl:
+                    tp.add(tq)
+                removed_purls_all.update(tp)
+                mitigated_batch.extend(matched_f)
+                remaining_batch = [f for f in remaining_batch if f.id not in matched_ids]
+                batch_warnings.append(
+                    {
+                        "severity": "WARNING",
+                        "code": "REMOVAL_IMPACT_UNKNOWN",
+                        "message": f"Removing {tq} may break imports or runtime behavior in dependent modules.",
+                    }
+                )
+            elif act == "replace":
+                mitigated_batch.extend(matched_f)
+                remaining_batch = [f for f in remaining_batch if f.id not in matched_ids]
+                batch_warnings.append(
+                    {
+                        "severity": "WARNING",
+                        "code": "REMOVAL_IMPACT_UNKNOWN",
+                        "message": f"Replacing {tq} may require code changes and compatibility testing.",
+                    }
+                )
+            else:  # upgrade
+                tver = (item.target_version or "").strip()
+                if tver:
+                    tc = comp_by_purl.get(tq) or comp_by_name.get(tq.lower())
+                    cver = (tc.version or "").strip().lstrip("vV") if tc else ""
+                    tclean = tver.lstrip("vV")
+                    if cver and tclean:
+                        cm, tm = cver.split(".")[0], tclean.split(".")[0]
+                        if cm.isdigit() and tm.isdigit() and int(tm) > int(cm):
+                            batch_warnings.append(
+                                {
+                                    "severity": "WARNING",
+                                    "code": "MAJOR_VERSION_JUMP",
+                                    "message": f"{tq}: Major version jump ({cver} → {tclean}). Breaking changes may occur.",
+                                }
+                            )
+                next_remaining = [f for f in remaining_batch if f.id not in matched_ids]
+                for f in matched_f:
+                    if not tver:
+                        next_remaining.append(f)
+                        unmitigated_batch.append(
+                            {
+                                "finding_id": f.id,
+                                "title": f.title,
+                                "cve_id": f.cve_id,
+                                "reason": "No target version specified for upgrade.",
+                            }
+                        )
+                        continue
+                    ev = f.evidence if isinstance(f.evidence, dict) else {}
+                    comp_obj = comp_by_purl.get(f.component_purl) or (
+                        comp_by_name.get(f.component_name.lower()) if f.component_name else None
+                    )
+                    eco = infer_component_ecosystem(
+                        f.component_purl or (comp_obj.purl if comp_obj else None),
+                        (comp_obj.ecosystem if comp_obj else None) or ev.get("ecosystem"),
+                        scan.input_format,
+                    )
+                    safe, reason = is_target_version_safe(
+                        tver,
+                        ev.get("affected_versions") or [],
+                        clean_fixed_versions(ev.get("fixed_versions") or []),
+                        eco,
+                    )
+                    if safe:
+                        mitigated_batch.append(f)
+                    else:
+                        next_remaining.append(f)
+                        unmitigated_batch.append(
+                            {"finding_id": f.id, "title": f.title, "cve_id": f.cve_id, "reason": reason}
+                        )
+                remaining_batch = next_remaining
+
+        if removed_purls_all and canon_b:
+            kept_b = [c for c in canon_b if c.purl not in removed_purls_all]
+            sim_graph_batch = DependencyGraph()
+            if kept_b:
+                sim_graph_batch.build_from_components(kept_b)
+
+        remaining_dicts_b = [
+            {
+                "category": f.category,
+                "severity": f.severity,
+                "score": f.score,
+                "confidence": f.confidence if f.confidence is not None else (f.evidence or {}).get("confidence", 0.5) if isinstance(f.evidence, dict) else 0.5,
+                "cve_id": f.cve_id,
+                "is_kev": bool((f.evidence or {}).get("is_kev")) if isinstance(f.evidence, dict) else False,
+                "evidence": dict(f.evidence) if isinstance(f.evidence, dict) else {},
+                "component_purl": f.component_purl,
+                "component_name": f.component_name,
+                "title": f.title,
+                "is_suppressed": bool(getattr(f, "is_suppressed", False)),
+            }
+            for f in remaining_batch
+            if not getattr(f, "is_suppressed", False)
+        ]
+        sim_br_b = analyze_blast_radius(remaining_dicts_b, sim_graph_batch) if remaining_dicts_b else None
+        sim_ps_b = _derive_provider_status_from_provenance(scan.intelligence_provenance)
+        sim_res_b = calculate_risk(remaining_dicts_b, blast_radius=sim_br_b, provider_status=sim_ps_b)
+        proj_score_b = sim_res_b["risk_score"]
+        delta_b = round(proj_score_b - orig_score, 1)
+        proj_obj_b = repo.get_project(db, scan.project_id)
+        project_env_b = (proj_obj_b.environment if proj_obj_b and proj_obj_b.environment else "production").lower()
+        orig_policy_b = getattr(scan, "policy_decision", None) or evaluate_policy(
+            getattr(scan, "risk_level", "LOW") or "LOW", orig_score, environment=project_env_b
+        )["decision"]
+        proj_policy_b = evaluate_policy(sim_res_b["risk_level"], proj_score_b, environment=project_env_b)
+        blockers_b = [
+            {
+                "component_name": d.get("component_name"),
+                "component_purl": d.get("component_purl"),
+                "title": d.get("title"),
+                "severity": d.get("severity"),
+                "score": d.get("score"),
+                "category": d.get("category"),
+            }
+            for d in sorted(remaining_dicts_b, key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]
+        ]
+        if any(a.action.strip().lower() == "upgrade" for a in action_list):
+            batch_warnings.append(
+                {
+                    "severity": "INFO",
+                    "code": "TRANSITIVE_COMPATIBILITY_UNKNOWN",
+                    "message": "Full transitive dependency resolution and peer-dependency compatibility are UNKNOWN without re-resolving the lockfile and running tests.",
+                }
+            )
+        return {
+            "scan_id": scan_id,
+            "is_hypothetical": True,
+            "is_batch": True,
+            "actions_applied": [a.model_dump() for a in action_list],
+            "simulation_notice": (
+                "HYPOTHETICAL BATCH SIMULATION ONLY: Persisted scan findings and dependencies were NOT modified. "
+                "Re-scan updated manifests to verify actual remediation."
+            ),
+            "action": "batch",
+            "component_purl": f"{len(action_list)} action(s)",
+            "target_version": None,
+            "original_score": orig_score,
+            "projected_score": proj_score_b,
+            "risk_delta": delta_b,
+            "original_policy_decision": str(orig_policy_b),
+            "projected_policy_decision": str(proj_policy_b["decision"]),
+            "projected_policy_reason": proj_policy_b.get("reason"),
+            "compatibility_warnings": batch_warnings,
+            "compatibility_status": "UNKNOWN",
+            "score_blockers": blockers_b,
+            "mitigated_count": len(mitigated_batch),
+            "mitigated_findings": [f.title for f in mitigated_batch],
+            "unmitigated_count": len(unmitigated_batch),
+            "unmitigated_findings": unmitigated_batch,
+            "remaining_count": len(remaining_batch),
+            "projected_risk_level": sim_res_b["risk_level"],
+            "projected_confidence": sim_res_b["confidence"],
+            "projected_data_quality": sim_res_b["data_quality"],
+            "projected_blast_radius": sim_br_b,
+            "projected_metrics": sim_res_b["metrics_breakdown"],
+            "explanation": (
+                f"Batch simulation of {len(action_list)} action(s) mitigates {len(mitigated_batch)} finding(s), "
+                f"projecting risk score from {orig_score} to {proj_score_b} ({delta_b:+0.1f} pts) "
+                f"and policy from {orig_policy_b} to {proj_policy_b['decision']}."
+            ),
+        }
 
     # Prefer strict PURL match; fall back to name match ONLY when unique and not a PURL query
     target_query = (req.component_purl or "").strip()
@@ -761,6 +1005,64 @@ def simulate_remediation(
     proj_score = sim_result["risk_score"]
     delta = round(proj_score - orig_score, 1)
 
+    # Evaluate projected policy decision deterministically using the same policy engine
+    from app.engine.policy.policy_engine import evaluate_policy
+
+    proj_obj = repo.get_project(db, scan.project_id)
+    project_env = (proj_obj.environment if proj_obj and proj_obj.environment else "production").lower()
+    orig_policy = getattr(scan, "policy_decision", None) or evaluate_policy(
+        getattr(scan, "risk_level", "LOW") or "LOW",
+        orig_score,
+        environment=project_env,
+    )["decision"]
+    projected_policy_info = evaluate_policy(
+        sim_result["risk_level"],
+        proj_score,
+        environment=project_env,
+    )
+
+    # Honest compatibility & breaking-change warnings (never fabricate compatibility proof)
+    compatibility_warnings: list[dict] = []
+    if action_norm == "upgrade" and req.target_version:
+        target_clean = req.target_version.strip().lstrip("vV")
+        target_comp = comp_by_purl.get(target_query) or comp_by_name.get(target_query.lower())
+        cur_ver = (target_comp.version or "").strip().lstrip("vV") if target_comp else ""
+        if cur_ver and target_clean:
+            cur_major = cur_ver.split(".")[0]
+            tgt_major = target_clean.split(".")[0]
+            if cur_major.isdigit() and tgt_major.isdigit() and int(tgt_major) > int(cur_major):
+                compatibility_warnings.append(
+                    {
+                        "severity": "WARNING",
+                        "code": "MAJOR_VERSION_JUMP",
+                        "message": (
+                            f"Major version jump detected ({cur_ver} → {target_clean}). "
+                            "Breaking API changes may occur; run unit/integration tests before merging."
+                        ),
+                    }
+                )
+        compatibility_warnings.append(
+            {
+                "severity": "INFO",
+                "code": "TRANSITIVE_COMPATIBILITY_UNKNOWN",
+                "message": (
+                    "Full transitive dependency resolution and peer-dependency compatibility are UNKNOWN "
+                    "without re-resolving the lockfile and running your test suite."
+                ),
+            }
+        )
+    elif action_norm in ("remove", "replace"):
+        compatibility_warnings.append(
+            {
+                "severity": "WARNING",
+                "code": "REMOVAL_IMPACT_UNKNOWN",
+                "message": (
+                    f"Action '{action_norm}' may break imports or runtime behavior in dependent modules. "
+                    "Verify dependent code and run regression tests."
+                ),
+            }
+        )
+
     return {
         "scan_id": scan_id,
         "is_hypothetical": True,
@@ -774,6 +1076,22 @@ def simulate_remediation(
         "original_score": orig_score,
         "projected_score": proj_score,
         "risk_delta": delta,
+        "original_policy_decision": str(orig_policy),
+        "projected_policy_decision": str(projected_policy_info["decision"]),
+        "projected_policy_reason": projected_policy_info.get("reason"),
+        "compatibility_warnings": compatibility_warnings,
+        "compatibility_status": "UNKNOWN",
+        "score_blockers": [
+            {
+                "component_name": d.get("component_name"),
+                "component_purl": d.get("component_purl"),
+                "title": d.get("title"),
+                "severity": d.get("severity"),
+                "score": d.get("score"),
+                "category": d.get("category"),
+            }
+            for d in sorted(remaining_dicts, key=lambda x: float(x.get("score") or 0.0), reverse=True)[:5]
+        ],
         "mitigated_count": len(mitigated),
         "mitigated_findings": [f.title for f in mitigated],
         "unmitigated_count": len(unmitigated_details),
@@ -788,7 +1106,8 @@ def simulate_remediation(
             f"Hypothetical {action_norm} on {req.component_purl}"
             + (f" to {req.target_version}" if req.target_version else "")
             + f" mitigates {len(mitigated)} finding(s) and leaves {len(unmitigated_details)} component finding(s) unresolved, "
-            f"projecting risk score from {orig_score} to {proj_score} ({delta:+0.1f} pts)."
+            f"projecting risk score from {orig_score} to {proj_score} ({delta:+0.1f} pts) "
+            f"and policy from {orig_policy} to {projected_policy_info['decision']}."
         ),
     }
 

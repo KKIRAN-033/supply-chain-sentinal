@@ -43,8 +43,11 @@ export default function DependencyGraph({ nodes, edges, findings = [] }: Depende
   useEffect(() => {
     if (!containerRef.current || nodes.length === 0) return;
 
-    let cy: any;
+    let cy: any = null;
+    let activeLayout: any = null;
+    let cancelled = false;
     import('cytoscape').then(cytoscapeModule => {
+      if (cancelled || !containerRef.current) return;
       const cytoscape = cytoscapeModule.default || cytoscapeModule;
 
       const elements = [
@@ -123,28 +126,39 @@ export default function DependencyGraph({ nodes, edges, findings = [] }: Depende
             } as any,
           },
         ],
-        layout: {
-          name: layoutName,
-          animate: true,
-          animationDuration: 600,
-          padding: 40,
-          ...(layoutName === 'cose'
-            ? {
-                nodeRepulsion: () => 9000,
-                idealEdgeLength: () => 90,
-                gravity: 0.25,
-              }
-            : {}),
-        } as any,
+        layout: { name: 'preset' } as any,
       });
+
+      // Run layout deterministically without async rAF ticks that can fire after unmount/StrictMode remount
+      if (cancelled || !containerRef.current || !containerRef.current.isConnected || cy.destroyed()) {
+        try {
+          cy.destroy();
+        } catch {}
+        return;
+      }
+      activeLayout = cy.layout({
+        name: layoutName,
+        animate: false,
+        padding: 40,
+        ...(layoutName === 'cose'
+          ? {
+              nodeRepulsion: () => 9000,
+              idealEdgeLength: () => 90,
+              gravity: 0.25,
+            }
+          : {}),
+      } as any);
+      activeLayout.run();
 
       // Interactive click node handler
       cy.on('tap', 'node', (evt: any) => {
+        if (cancelled || !cy || cy.destroyed()) return;
         const data = evt.target.data();
         setSelectedNode(data);
       });
 
       cy.on('tap', (evt: any) => {
+        if (cancelled || !cy || cy.destroyed()) return;
         if (evt.target === cy) {
           setSelectedNode(null);
         }
@@ -154,8 +168,25 @@ export default function DependencyGraph({ nodes, edges, findings = [] }: Depende
     });
 
     return () => {
-      if (cyRef.current) {
-        cyRef.current.destroy();
+      cancelled = true;
+      if (activeLayout) {
+        try {
+          activeLayout.stop();
+        } catch {}
+        activeLayout = null;
+      }
+      const inst = cy || cyRef.current;
+      if (inst && typeof inst.destroyed === 'function' ? !inst.destroyed() : Boolean(inst)) {
+        try {
+          inst.stop();
+          inst.elements().stop();
+        } catch {}
+        try {
+          inst.destroy();
+        } catch {}
+      }
+      if (cyRef.current === inst) {
+        cyRef.current = null;
       }
     };
   }, [nodes, edges, layoutName]);

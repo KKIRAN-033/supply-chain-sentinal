@@ -114,12 +114,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             <form onSubmit={handleSubmit} className="space-y-4">
               {bootstrapRequired && (
                 <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  <label htmlFor="bootstrap-name" className="block text-xs font-medium text-slate-300 mb-1.5">
                     Administrator Name
                   </label>
                   <input
+                    id="bootstrap-name"
+                    name="name"
                     type="text"
                     required
+                    autoComplete="name"
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
                     placeholder="Security Administrator"
@@ -130,10 +133,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
               {bootstrapRequired && bootstrapTokenRequired && (
                 <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  <label htmlFor="bootstrap-token" className="block text-xs font-medium text-slate-300 mb-1.5">
                     One-Time Setup Token
                   </label>
                   <input
+                    id="bootstrap-token"
+                    name="bootstrap_token"
                     type="password"
                     required
                     value={bootstrapToken}
@@ -145,7 +150,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               )}
 
               <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                <label htmlFor="login-username" className="block text-xs font-medium text-slate-300 mb-1.5">
                   Work Email or Username
                 </label>
                 <div className="relative">
@@ -153,6 +158,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                     👤
                   </span>
                   <input
+                    id="login-username"
+                    name="username"
                     type="text"
                     required
                     autoComplete="username"
@@ -166,7 +173,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-medium text-slate-300">
+                  <label htmlFor="login-password" className="block text-xs font-medium text-slate-300">
                     Password
                   </label>
                   {bootstrapRequired && (
@@ -180,6 +187,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                     🔑
                   </span>
                   <input
+                    id="login-password"
+                    name="password"
                     type="password"
                     required
                     autoComplete={bootstrapRequired ? 'new-password' : 'current-password'}
@@ -213,6 +222,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
         </div>
 
         <div className="mt-6 text-center text-xs text-slate-500 space-y-1">
+          {!bootstrapRequired && (
+            <p className="text-slate-400">
+              Need an account? Ask your organization administrator to invite you.
+            </p>
+          )}
           <p>Fail-Closed Authorization • Deterministic Audit Trail</p>
         </div>
       </div>

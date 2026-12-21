@@ -16,6 +16,7 @@ export default function WhatIfSimulator() {
   const [selectedPurl, setSelectedPurl] = useState<string>(initialPurl);
   const [action, setAction] = useState<'upgrade' | 'remove' | 'replace'>('upgrade');
   const [targetVersion, setTargetVersion] = useState<string>(initialTarget);
+  const [batchQueue, setBatchQueue] = useState<{ action: 'upgrade' | 'remove' | 'replace'; component_purl: string; target_version?: string }[]>([]);
 
   const [simulating, setSimulating] = useState(false);
   const [simResult, setSimResult] = useState<any | null>(null);
@@ -81,16 +82,32 @@ export default function WhatIfSimulator() {
       .catch(console.error);
   }, [selectedProjectId]);
 
+  const handleAddToBatch = () => {
+    if (!selectedPurl) return;
+    setBatchQueue(prev => [
+      ...prev.filter(item => item.component_purl !== selectedPurl),
+      {
+        action,
+        component_purl: selectedPurl,
+        ...(action === 'upgrade' && targetVersion ? { target_version: targetVersion } : {}),
+      },
+    ]);
+  };
+
   const handleSimulate = async () => {
-    if (!activeScanId || !selectedPurl) return;
+    if (!activeScanId) return;
+    if (batchQueue.length === 0 && !selectedPurl) return;
     setSimulating(true);
     setError('');
     try {
-      const res = await api.simulateRemediation(activeScanId, {
-        action,
-        component_purl: selectedPurl,
-        target_version: action === 'upgrade' ? targetVersion : undefined,
-      });
+      const res =
+        batchQueue.length > 0
+          ? await api.simulateRemediation(activeScanId, { actions: batchQueue })
+          : await api.simulateRemediation(activeScanId, {
+              action,
+              component_purl: selectedPurl,
+              target_version: action === 'upgrade' ? targetVersion : undefined,
+            });
       setSimResult(res);
     } catch (e: any) {
       setError(e.message || 'Simulation failed');
@@ -202,13 +219,58 @@ export default function WhatIfSimulator() {
             </div>
           )}
 
-          <button
-            onClick={handleSimulate}
-            disabled={simulating || !activeScanId}
-            className="btn-primary w-full py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2"
-          >
-            {simulating ? 'Calculating Deterministic Impact...' : '▶ Run Simulation'}
-          </button>
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleAddToBatch}
+              disabled={!selectedPurl}
+              className="w-full py-2 rounded-lg bg-sentinel-surface hover:bg-sentinel-card border border-sentinel-border text-xs font-semibold text-gray-200 transition-colors"
+            >
+              + Add to Batch Queue ({batchQueue.length})
+            </button>
+
+            {batchQueue.length > 0 && (
+              <div className="space-y-1.5 p-2.5 rounded-lg bg-sentinel-surface border border-sentinel-border">
+                <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-gray-400">
+                  <span>Queued Actions</span>
+                  <button
+                    type="button"
+                    onClick={() => setBatchQueue([])}
+                    className="text-red-400 hover:text-red-300"
+                  >
+                    Clear All
+                  </button>
+                </div>
+                {batchQueue.map((item, idx) => (
+                  <div key={idx} className="flex items-center justify-between gap-2 text-[11px] font-mono text-gray-200">
+                    <span className="truncate">
+                      <strong className="text-sentinel-accent uppercase">{item.action}</strong> {item.component_purl}
+                      {item.target_version ? ` → ${item.target_version}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setBatchQueue(prev => prev.filter((_, i) => i !== idx))}
+                      className="text-gray-500 hover:text-red-400"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <button
+              onClick={handleSimulate}
+              disabled={simulating || !activeScanId}
+              className="btn-primary w-full py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2"
+            >
+              {simulating
+                ? 'Calculating Deterministic Impact...'
+                : batchQueue.length > 0
+                ? `▶ Run Batch Simulation (${batchQueue.length})`
+                : '▶ Run Simulation'}
+            </button>
+          </div>
 
           {error && <p className="text-xs text-red-400">{error}</p>}
         </div>
@@ -256,6 +318,77 @@ export default function WhatIfSimulator() {
                   </span>
                 </div>
               </div>
+
+              {/* Policy Decision Transition & Compatibility Warnings */}
+              {(simResult.original_policy_decision || simResult.projected_policy_decision) && (
+                <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-lg bg-sentinel-surface border border-sentinel-border text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="text-gray-400 uppercase tracking-wider font-semibold">Policy Gate:</span>
+                    <span className="px-2 py-0.5 rounded bg-gray-800 text-gray-200 font-mono font-bold">
+                      {simResult.original_policy_decision || 'UNKNOWN'}
+                    </span>
+                    <span className="text-gray-500">→</span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono font-bold ${
+                        simResult.projected_policy_decision === 'ALLOW'
+                          ? 'bg-green-500/20 text-green-300'
+                          : simResult.projected_policy_decision === 'REVIEW'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : 'bg-red-500/20 text-red-300'
+                      }`}
+                    >
+                      {simResult.projected_policy_decision || 'UNKNOWN'}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-gray-400">
+                    Compatibility: <strong className="text-amber-300">{simResult.compatibility_status || 'UNKNOWN'}</strong>
+                  </span>
+                </div>
+              )}
+
+              {Array.isArray(simResult.score_blockers) && simResult.score_blockers.length > 0 && (
+                <div className="p-4 rounded-lg bg-sentinel-surface border border-sentinel-border space-y-2">
+                  <h3 className="text-xs font-bold text-gray-300 uppercase tracking-wider">
+                    Why is the projected score still {simResult.projected_score}? (Top Remaining Blockers)
+                  </h3>
+                  <ul className="space-y-1">
+                    {simResult.score_blockers.map((b: any, idx: number) => (
+                      <li key={idx} className="text-xs text-gray-300 flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          <strong className="text-amber-300 mr-1.5">[{b.severity}]</strong>
+                          {b.title || b.component_name}
+                        </span>
+                        <span className="font-mono text-[11px] text-gray-400 shrink-0">
+                          {b.category} · {Math.round(Number(b.score || 0))} pts
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {Array.isArray(simResult.compatibility_warnings) && simResult.compatibility_warnings.length > 0 && (
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider">
+                    Compatibility &amp; Breaking-Change Warnings
+                  </h3>
+                  <ul className="space-y-1.5">
+                    {simResult.compatibility_warnings.map((w: any, idx: number) => (
+                      <li
+                        key={idx}
+                        className={`text-xs p-2.5 rounded border ${
+                          w.severity === 'WARNING'
+                            ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                            : 'bg-sentinel-surface border-sentinel-border text-gray-300'
+                        }`}
+                      >
+                        <strong className="font-mono mr-1.5">[{w.code}]</strong>
+                        {w.message}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
               {/* Hypothetical Notice & Explanation Banner */}
               <div className="p-4 rounded-lg bg-sentinel-accent/10 border border-sentinel-accent/30 text-xs text-sentinel-accent-glow leading-relaxed space-y-1.5">

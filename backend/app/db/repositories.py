@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import and_, func, or_, text
+from sqlalchemy import and_, func, or_, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -2097,6 +2097,162 @@ def _apply_advisory_update_to_row(
     return True
 
 
+def _apply_advisory_update_atomic(
+    db: Session,
+    existing: VulnerabilityAdvisory,
+    item: dict,
+    batch_snaps: list[dict],
+    now: datetime,
+) -> bool:
+    """Atomically apply monotonic upstream revision update using DB-level timestamp guard.
+
+    Prevents concurrent lost-update races on both SQLite and PostgreSQL by requiring
+    (source_updated_at IS NULL OR source_updated_at <= incoming_src_upd) in the UPDATE WHERE clause.
+    """
+    existing_upd = _norm_naive_dt(existing.source_updated_at)
+    pub_dt = _norm_naive_dt(item.get("published_at"))
+    src_upd = _norm_naive_dt(item.get("source_updated_at"))
+    fetched_dt = _norm_naive_dt(item.get("last_fetched_at")) or now
+    validated_dt = _norm_naive_dt(item.get("last_validated_at")) or now
+    inc_raw = dict(item.get("raw_metadata") or {}) if isinstance(item.get("raw_metadata"), dict) else {}
+
+    if existing_upd is not None and (src_upd is None or src_upd < existing_upd):
+        return False
+
+    adv_status = str(item.get("advisory_status") or "ACTIVE").upper()
+    is_withdrawn = adv_status == "WITHDRAWN"
+    is_rejected = adv_status == "REJECTED"
+
+    new_title = item.get("title") or existing.title
+    new_summary = (
+        item.get("description")
+        if item.get("description") is not None
+        else (item.get("summary") if item.get("summary") is not None else existing.summary)
+    )
+    new_severity = item.get("severity") or existing.severity
+    new_cvss = item.get("cvss_score") if item.get("cvss_score") is not None else existing.cvss_score
+    new_aff_versions = (
+        list(item["affected_versions"])
+        if "affected_versions" in item and item["affected_versions"] is not None
+        else list(existing.affected_versions or [])
+    )
+    new_aff_ranges = (
+        list(item["affected_ranges"])
+        if "affected_ranges" in item and item["affected_ranges"] is not None
+        else list(existing.affected_ranges or [])
+    )
+    new_fixed = (
+        list(item["fixed_versions"])
+        if "fixed_versions" in item and item["fixed_versions"] is not None
+        else list(existing.fixed_versions or [])
+    )
+
+    same_revision_ts = existing_upd is not None and src_upd is not None and src_upd == existing_upd
+    content_changed = (
+        (existing.advisory_status or "ACTIVE").upper() != adv_status
+        or (existing.severity or "UNKNOWN") != new_severity
+        or existing.cvss_score != new_cvss
+        or list(existing.affected_versions or []) != new_aff_versions
+        or list(existing.affected_ranges or []) != new_aff_ranges
+        or list(existing.fixed_versions or []) != new_fixed
+    )
+
+    existing_raw = dict(existing.raw_metadata or {}) if isinstance(existing.raw_metadata, dict) else {}
+    history = list(existing_raw.get("revision_history") or [])
+    rev_count = int(existing_raw.get("revision_count") or 1)
+    if batch_snaps:
+        history.extend(batch_snaps)
+        rev_count += len(batch_snaps)
+
+    if content_changed and (not same_revision_ts or existing_upd is None or src_upd > existing_upd):
+        history.append(
+            _advisory_snapshot(
+                source=existing.source,
+                source_advisory_id=existing.source_advisory_id,
+                source_updated_at=existing_upd,
+                last_fetched_at=_norm_naive_dt(existing.last_fetched_at),
+                advisory_status=existing.advisory_status or "ACTIVE",
+                severity=existing.severity or "UNKNOWN",
+                cvss_score=existing.cvss_score,
+                affected_versions=list(existing.affected_versions or []),
+                affected_ranges=list(existing.affected_ranges or []),
+                fixed_versions=list(existing.fixed_versions or []),
+                superseded_at=now,
+            )
+        )
+        rev_count += 1
+
+    if same_revision_ts and not content_changed:
+        values: dict = {
+            "last_fetched_at": fetched_dt,
+            "last_validated_at": validated_dt,
+            "is_kev": bool(item.get("is_kev") or existing.is_kev),
+        }
+        if item.get("kev_metadata"):
+            values["kev_metadata"] = item.get("kev_metadata")
+        if batch_snaps:
+            merged_raw = {**existing_raw, **inc_raw}
+            merged_raw["revision_history"] = history[-10:]
+            merged_raw["revision_count"] = rev_count
+            values["raw_metadata"] = merged_raw
+    else:
+        merged_raw = {**existing_raw, **inc_raw}
+        merged_raw["revision_history"] = history[-10:]
+        merged_raw["revision_count"] = rev_count
+        values = {
+            "cve_id": item.get("cve_id") if item.get("cve_id") is not None else existing.cve_id,
+            "ghsa_id": item.get("ghsa_id") if item.get("ghsa_id") is not None else existing.ghsa_id,
+            "osv_id": item.get("osv_id") if item.get("osv_id") is not None else existing.osv_id,
+            "aliases": (
+                list(item["aliases"])
+                if "aliases" in item and item["aliases"] is not None
+                else (existing.aliases or [])
+            ),
+            "title": new_title,
+            "summary": new_summary,
+            "severity": new_severity,
+            "cvss_score": new_cvss,
+            "affected_versions": new_aff_versions,
+            "affected_ranges": new_aff_ranges,
+            "fixed_versions": new_fixed,
+            "references": (
+                list(item["references"])
+                if "references" in item and item["references"] is not None
+                else (existing.references or [])
+            ),
+            "is_kev": bool(item.get("is_kev") or existing.is_kev),
+            "is_withdrawn": is_withdrawn,
+            "is_rejected": is_rejected,
+            "advisory_status": adv_status,
+            "last_fetched_at": fetched_dt,
+            "last_validated_at": validated_dt,
+            "raw_metadata": merged_raw,
+        }
+        if item.get("kev_metadata"):
+            values["kev_metadata"] = item.get("kev_metadata")
+        if pub_dt:
+            values["published_at"] = pub_dt
+        if src_upd:
+            values["source_updated_at"] = src_upd
+
+    if src_upd is None:
+        ts_guard = VulnerabilityAdvisory.source_updated_at.is_(None)
+    else:
+        ts_guard = or_(
+            VulnerabilityAdvisory.source_updated_at.is_(None),
+            VulnerabilityAdvisory.source_updated_at <= src_upd,
+        )
+
+    res = db.execute(
+        update(VulnerabilityAdvisory)
+        .where(VulnerabilityAdvisory.id == existing.id, ts_guard)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    db.expire(existing)
+    return (res.rowcount or 0) == 1
+
+
 def upsert_normalized_advisories(db: Session, records: list) -> dict[str, int]:
     """Transactionally upsert normalized vulnerability advisories with monotonic revision precedence & concurrency safety."""
     if not records:
@@ -2146,22 +2302,22 @@ def upsert_normalized_advisories(db: Session, records: list) -> dict[str, int]:
         deduped[key] = item
 
     upserted = 0
+    dialect = db.bind.dialect.name if db.bind is not None else ""
     for key, item in sorted(deduped.items(), key=lambda kv: kv[0]):
         source, adv_id, eco, pkg = key
-        existing = (
-            db.query(VulnerabilityAdvisory)
-            .filter(
-                VulnerabilityAdvisory.source == source,
-                VulnerabilityAdvisory.source_advisory_id == adv_id,
-                VulnerabilityAdvisory.ecosystem == eco,
-                VulnerabilityAdvisory.package_name == pkg,
-            )
-            .first()
+        query = db.query(VulnerabilityAdvisory).filter(
+            VulnerabilityAdvisory.source == source,
+            VulnerabilityAdvisory.source_advisory_id == adv_id,
+            VulnerabilityAdvisory.ecosystem == eco,
+            VulnerabilityAdvisory.package_name == pkg,
         )
+        if dialect == "postgresql":
+            query = query.with_for_update()
+        existing = query.first()
         batch_snaps = intra_superseded.get(key, [])
 
         if existing:
-            if _apply_advisory_update_to_row(existing, item, batch_snaps, now):
+            if _apply_advisory_update_atomic(db, existing, item, batch_snaps, now):
                 upserted += 1
             else:
                 skipped_stale += 1
@@ -2214,19 +2370,18 @@ def upsert_normalized_advisories(db: Session, records: list) -> dict[str, int]:
             upserted += 1
         except IntegrityError:
             # Concurrent worker inserted the same composite advisory key; re-read and apply monotonic rules
-            raced_existing = (
-                db.query(VulnerabilityAdvisory)
-                .filter(
-                    VulnerabilityAdvisory.source == source,
-                    VulnerabilityAdvisory.source_advisory_id == adv_id,
-                    VulnerabilityAdvisory.ecosystem == eco,
-                    VulnerabilityAdvisory.package_name == pkg,
-                )
-                .first()
+            raced_q = db.query(VulnerabilityAdvisory).filter(
+                VulnerabilityAdvisory.source == source,
+                VulnerabilityAdvisory.source_advisory_id == adv_id,
+                VulnerabilityAdvisory.ecosystem == eco,
+                VulnerabilityAdvisory.package_name == pkg,
             )
+            if dialect == "postgresql":
+                raced_q = raced_q.with_for_update()
+            raced_existing = raced_q.first()
             if not raced_existing:
                 raise
-            if _apply_advisory_update_to_row(raced_existing, item, batch_snaps, now):
+            if _apply_advisory_update_atomic(db, raced_existing, item, batch_snaps, now):
                 upserted += 1
             else:
                 skipped_stale += 1

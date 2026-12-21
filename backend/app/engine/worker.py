@@ -235,9 +235,11 @@ class ScanWorkerLoop:
 
     def get_status(self) -> dict:
         running = self.is_alive()
+        intel_running = bool(self._intel_thread and self._intel_thread.is_alive() and not self._stop_event.is_set())
         return {
             "active": running,
             "worker_alive": running,
+            "intel_scheduler_alive": intel_running,
             "worker_id": _WORKER_INSTANCE_ID,
             "started_at": self.started_at,
             "last_heartbeat_at": self.last_heartbeat_at,
@@ -296,6 +298,17 @@ class ScanWorkerLoop:
                     logger.warning("Scheduled rescan tick error (%s)", type(exc).__name__)
                 finally:
                     sched_db.close()
+            notif_db = db_base.SessionLocal()
+            try:
+                from app.engine.monitoring.notifier import recover_and_retry_notifications
+
+                rec = recover_and_retry_notifications(notif_db)
+                if rec.get("recovered_stale_sending") or rec.get("retried"):
+                    logger.info("Alert notification recovery/retry: %s", rec)
+            except Exception as exc:
+                logger.warning("Alert notification recovery tick error (%s)", type(exc).__name__)
+            finally:
+                notif_db.close()
             self._stop_event.wait(timeout=30.0)
 
     def _run(self) -> None:

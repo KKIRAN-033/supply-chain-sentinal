@@ -135,7 +135,7 @@ function AppLayout() {
   }, []);
 
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUser || authValidating) return;
     api.listProjects()
       .then(prjs => {
         setProjects(prjs);
@@ -147,7 +147,7 @@ function AppLayout() {
         }
       })
       .catch(console.error);
-  }, [currentUser, location.pathname]);
+  }, [currentUser, authValidating, location.pathname]);
 
   // Listen to project switch events from child pages
   useEffect(() => {
@@ -286,16 +286,16 @@ function AppLayout() {
             >
               ☰
             </button>
-            <div className="hidden sm:block">
+            <div className="hidden sm:block shrink-0 whitespace-nowrap">
               <span className="text-[10px] uppercase tracking-wider text-gray-500 font-bold block">Organization</span>
               <span className="text-xs font-bold text-gray-200">{currentUser?.organization || 'Organization'}</span>
             </div>
           </div>
 
           {/* Center: Project Switcher & Search Bar */}
-          <div className="flex items-center gap-3 flex-1 max-w-xl">
+          <div className="flex items-center gap-3 flex-1 min-w-0 max-w-xl">
             {/* Project Selector */}
-            <div className="w-48 hidden md:block">
+            <div className="w-44 xl:w-48 hidden md:block shrink-0">
               <select
                 value={activeProjectId}
                 onChange={e => handleProjectSelect(e.target.value)}
@@ -323,13 +323,13 @@ function AppLayout() {
           </div>
 
           {/* Right: CTA & User Identity */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 lg:gap-3 shrink-0">
             <button
               onClick={() => {
                 setAiContext({ projectId: activeProjectId });
                 setAiModalOpen(true);
               }}
-              className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-blue-600/30 to-cyan-600/30 hover:from-blue-600/50 hover:to-cyan-600/50 border border-cyan-500/50 text-cyan-300 hover:text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm shadow-cyan-500/10 transition-all cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-blue-600/30 to-cyan-600/30 hover:from-blue-600/50 hover:to-cyan-600/50 border border-cyan-500/50 text-cyan-300 hover:text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm shadow-cyan-500/10 transition-all cursor-pointer"
               title="Consult AI Security Analyst"
             >
               <span>🤖</span>
@@ -338,7 +338,7 @@ function AppLayout() {
 
             <button
               onClick={() => navigate(activeProjectId ? `/upload?project=${activeProjectId}` : '/upload')}
-              className="btn-primary text-xs py-1.5 px-3 flex items-center gap-1.5 font-semibold"
+              className="btn-primary text-xs py-1.5 px-3 flex items-center gap-1.5 font-semibold whitespace-nowrap shrink-0"
             >
               <span>⬆️</span> Run Scan
             </button>

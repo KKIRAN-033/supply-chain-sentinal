@@ -260,12 +260,25 @@ def readiness():
         "database": False,
         "storage": False,
     }
+    queue_metrics = {
+        "queued_jobs": 0,
+        "running_jobs": 0,
+        "failed_jobs": 0,
+    }
 
     db = None
     try:
         db = SessionLocal()
         db.execute(text("SELECT 1"))
         checks["database"] = True
+        try:
+            from app.db.models import ScanJob
+
+            queue_metrics["queued_jobs"] = db.query(ScanJob).filter(ScanJob.status == "QUEUED").count()
+            queue_metrics["running_jobs"] = db.query(ScanJob).filter(ScanJob.status == "RUNNING").count()
+            queue_metrics["failed_jobs"] = db.query(ScanJob).filter(ScanJob.status == "FAILED").count()
+        except Exception as qe:
+            logger.warning("Readiness queue metric probe skipped (%s)", type(qe).__name__)
     except Exception as e:
         logger.error("Readiness DB probe failed (%s)", type(e).__name__)
     finally:
@@ -287,6 +300,8 @@ def readiness():
         "status": "ready" if all_ready else "not_ready",
         "checks": checks,
         "worker_alive": bool(worker_status.get("worker_alive")),
+        "intel_scheduler_alive": bool(worker_status.get("intel_scheduler_alive")),
+        "queue": queue_metrics,
     }
     if (settings.ENVIRONMENT or "").lower() != "production":
         payload["database_backend"] = (

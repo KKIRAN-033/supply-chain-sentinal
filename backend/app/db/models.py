@@ -456,6 +456,27 @@ class Alert(Base):
     updated_at = Column(DateTime, nullable=False, default=utc_now)
 
 
+class NotificationSetting(Base):
+    """Organization-scoped alert notification preferences configured via UI."""
+
+    __tablename__ = "notification_settings"
+
+    id = Column(String, primary_key=True)
+    organization_id = Column(
+        String,
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False,
+        index=True,
+    )
+    enabled = Column(Boolean, nullable=False, default=True)
+    email_recipients = Column(Text, nullable=True)  # Comma-separated verified recipient emails
+    webhook_url = Column(String, nullable=True)
+    min_severity = Column(String, nullable=False, default="HIGH")  # LOW | MEDIUM | HIGH | CRITICAL
+    notify_fix_available = Column(Boolean, nullable=False, default=True)
+    updated_at = Column(DateTime, nullable=False, default=utc_now)
+
+
 class WebhookDelivery(Base):
     """Persisted webhook delivery IDs for replay/duplicate suppression (ISS-47)."""
 

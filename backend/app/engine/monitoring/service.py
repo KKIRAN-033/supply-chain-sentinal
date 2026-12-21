@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.security import compute_sha256, generate_id, utc_now
 from app.db import repositories as repo
-from app.db.models import Alert, Component, Project, Scan, VulnerabilityAdvisory
+from app.db.models import Alert, Component, NotificationSetting, Project, Scan, VulnerabilityAdvisory
 from app.engine.intelligence.versioning import canonicalize_ecosystem, is_version_affected
 from app.engine.monitoring.notifier import dispatch_alert_notification
 from app.engine.worker import execute_scan_job, scan_worker
@@ -81,6 +81,7 @@ class MonitoringService:
         advisories: Optional[list[VulnerabilityAdvisory]] = None,
         *,
         dispatch_notifications: bool = True,
+        organization_id: Optional[str] = None,
     ) -> dict:
         """Match active advisories against latest COMPLETED scan components across active projects (ISS-05 / ISS-19 / ISS-32)."""
         active_advs = advisories
@@ -106,13 +107,27 @@ class MonitoringService:
         if not by_pkg:
             return {"matched": 0, "created": 0, "deduplicated": 0, "notifications": {}}
 
-        active_projects = db.query(Project).filter(Project.archived_at.is_(None)).all()
+        proj_query = db.query(Project).filter(Project.archived_at.is_(None))
+        if organization_id:
+            proj_query = proj_query.filter(Project.organization_id == organization_id)
+        active_projects = proj_query.all()
+        fix_notify_cache: dict[str, bool] = {}
         matched = 0
         created = 0
         deduplicated = 0
         notif_counts: dict[str, int] = {}
 
         for proj in active_projects:
+            if proj.organization_id not in fix_notify_cache:
+                org_pref = (
+                    db.query(NotificationSetting)
+                    .filter(NotificationSetting.organization_id == proj.organization_id)
+                    .first()
+                )
+                fix_notify_cache[proj.organization_id] = (
+                    bool(org_pref.notify_fix_available) if org_pref is not None else True
+                )
+            notify_fix = fix_notify_cache[proj.organization_id]
             latest_scan = (
                 db.query(Scan)
                 .filter(Scan.project_id == proj.id, Scan.status == "COMPLETED")
@@ -142,10 +157,43 @@ class MonitoringService:
                         continue
                     matched += 1
                     adv_key = (adv.cve_id or adv.ghsa_id or adv.source_advisory_id or adv.id).upper()
+                    fixed_list = [str(v).strip() for v in (adv.fixed_versions or []) if str(v).strip()]
+                    fixed_summary = ", ".join(fixed_list[:3]) if fixed_list else "Not yet published"
+                    recommended_action = (
+                        f"Update {comp.name} from {comp.version} to {fixed_list[0]} and run a fresh security scan."
+                        if fixed_list
+                        else f"Monitor {adv_key} for an official patch or consider replacing {comp.name}."
+                    )
+                    rich_description = (
+                        f"Project: {proj.name}\n"
+                        f"Installed version: {comp.version}\n"
+                        f"Fixed version: {fixed_summary}\n"
+                        f"Recommended action: {recommended_action}\n\n"
+                        f"{adv.summary or adv.title or f'Advisory matched existing component {comp.purl}.'}"
+                    )
                     dedup_raw = f"{proj.id}|{adv_key}|{comp.purl}"
                     dedup_key = hashlib.sha256(dedup_raw.encode("utf-8")).hexdigest()
                     existing = db.query(Alert).filter(Alert.dedup_key == dedup_key).first()
                     if existing:
+                        # Fix-available alert update: if an OPEN alert previously had no fixed version and one is now published
+                        if (
+                            existing.status == "OPEN"
+                            and fixed_list
+                            and "Fixed version: Not yet published" in (existing.description or "")
+                        ):
+                            existing.title = f"[Fix Available] {adv_key} in {comp.name}@{comp.version} → {fixed_list[0]}"
+                            existing.description = rich_description
+                            existing.updated_at = utc_now()
+                            if notify_fix:
+                                existing.notification_status = "PENDING"
+                                existing.notification_attempts = 0
+                                existing.notification_error = None
+                            db.commit()
+                            if dispatch_notifications and notify_fix:
+                                n_status = dispatch_alert_notification(db, existing)
+                                notif_counts[n_status] = notif_counts.get(n_status, 0) + 1
+                            created += 1
+                            continue
                         deduplicated += 1
                         continue
                     alert = Alert(
@@ -159,7 +207,7 @@ class MonitoringService:
                         component_name=comp.name,
                         severity=(adv.severity or "UNKNOWN").upper(),
                         title=f"{adv.cve_id or adv.source_advisory_id} affects {comp.name}@{comp.version}",
-                        description=adv.summary or adv.title or f"New advisory matched existing component {comp.purl}.",
+                        description=rich_description,
                         dedup_key=dedup_key,
                         status="OPEN",
                         notification_status="PENDING",

@@ -147,6 +147,19 @@ class Settings(BaseSettings):
     AI_MAX_REQUESTS_PER_MINUTE: int = 60
     ENABLE_LLM: bool = False
 
+    # Alert Notifications & Links
+    ALERT_WEBHOOK_URL: Optional[str] = None
+    SMTP_HOST: Optional[str] = None
+    SMTP_PORT: int = 587
+    SMTP_USER: Optional[str] = None
+    SMTP_PASSWORD: Optional[str] = None
+    SMTP_USE_TLS: bool = True
+    ALERT_EMAIL_FROM: str = "sentinel@localhost"
+    ALERT_EMAIL_TO: Optional[str] = None
+    ALERT_NOTIFICATION_MAX_ATTEMPTS: int = 3
+    ALERT_SENDING_STALE_SECONDS: int = 300
+    FRONTEND_URL: Optional[str] = None
+
     model_config = {
         "env_prefix": "SCS_",
         "env_file": str(_BACKEND_ENV_FILE),
