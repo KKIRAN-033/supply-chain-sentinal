@@ -100,7 +100,7 @@ def test_webhook_missing_supported_manifests_creates_no_scan_or_synthetic_sbom(c
                         json={
                             "tree": [
                                 {"type": "blob", "path": "README.md"},
-                                {"type": "blob", "path": "Cargo.toml"},
+                                {"type": "blob", "path": "Gemfile"},
                                 {"type": "blob", "path": "yarn.lock"},
                             ]
                         },

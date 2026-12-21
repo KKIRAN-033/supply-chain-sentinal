@@ -511,11 +511,12 @@ def _process_github_webhook_sync(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": "INVALID_DELIVERY_ID", "message": "Invalid X-GitHub-Delivery header"},
             )
-        try:
-            db.add(WebhookDelivery(delivery_id=delivery_id, event_name=event_name))
-            db.commit()
-        except IntegrityError:
-            db.rollback()
+        existing_delivery = (
+            db.query(WebhookDelivery)
+            .filter(WebhookDelivery.delivery_id == delivery_id)
+            .first()
+        )
+        if existing_delivery is not None:
             return JSONResponse(
                 status_code=status.HTTP_200_OK,
                 content={
@@ -852,6 +853,16 @@ def _process_github_webhook_sync(
         manifest_path=manifest_path,
         repository_slug=payload_slug,
     )
+
+    # Record WebhookDelivery ONLY after manifest fetch, validation, and scan enqueue succeed (P0-02)
+    if delivery_id:
+        from app.db.models import WebhookDelivery
+
+        try:
+            db.add(WebhookDelivery(delivery_id=delivery_id, event_name=event_name))
+            db.commit()
+        except IntegrityError:
+            db.rollback()
 
     return {
         "status": "ACCEPTED",

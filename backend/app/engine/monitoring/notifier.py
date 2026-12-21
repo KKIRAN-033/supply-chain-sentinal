@@ -210,9 +210,10 @@ def dispatch_alert_notification(db: Session, alert: Alert, *, max_attempts: Opti
         alert.last_notified_at = now
         alert.notification_error = None
     elif sent_any:
-        alert.notification_status = "SENT"
+        # Partial multi-channel failure (P0-05): mark FAILED so failed channel is not silently dropped
+        alert.notification_status = "FAILED"
         alert.last_notified_at = now
-        alert.notification_error = "; ".join(errors)[:500]
+        alert.notification_error = ("partial_delivery: " + "; ".join(errors))[:500]
     else:
         alert.notification_status = "FAILED"
         alert.notification_error = "; ".join(errors)[:500] or "delivery_failed"

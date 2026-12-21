@@ -1307,8 +1307,10 @@ def enrich_scan_with_intelligence(
                 kev_entry = kev_map[tok.strip().upper()]
                 break
         is_kev = bool(vuln.is_kev or kev_entry is not None)
-        severity = vuln.severity if vuln.severity != "UNKNOWN" else "MEDIUM"
-        score = _severity_to_score(severity, is_kev)
+        upstream_severity = (vuln.severity or "UNKNOWN").upper()
+        risk_severity = upstream_severity if upstream_severity != "UNKNOWN" else "MEDIUM"
+        severity = upstream_severity
+        score = _severity_to_score(risk_severity, is_kev)
         verified_fixed = clean_verified_fixed_versions(vuln.fixed_versions, ecosystem=eco)
 
         auth_sources = reconciled_adv.authoritative_sources or [
@@ -1420,6 +1422,8 @@ def enrich_scan_with_intelligence(
                     "source_advisory_id": vuln.source_advisory_id or vuln.cve_id,
                     "aliases": vuln.aliases,
                     "severity": severity,
+                    "upstream_severity": upstream_severity,
+                    "risk_fallback_applied": upstream_severity == "UNKNOWN",
                     "cvss_score": vuln.cvss_score,
                     "source": ",".join(auth_sources),
                     "authoritative_sources": auth_sources,

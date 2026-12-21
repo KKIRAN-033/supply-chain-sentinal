@@ -85,14 +85,15 @@ class MonitoringService:
     ) -> dict:
         """Match active advisories against latest COMPLETED scan components across active projects (ISS-05 / ISS-19 / ISS-32)."""
         active_advs = advisories
+        is_full_match = advisories is None
         if active_advs is None:
             active_advs = (
                 db.query(VulnerabilityAdvisory)
                 .filter(VulnerabilityAdvisory.advisory_status == "ACTIVE")
                 .all()
             )
-        if not active_advs:
-            return {"matched": 0, "created": 0, "deduplicated": 0, "notifications": {}}
+        if not active_advs and not is_full_match:
+            return {"matched": 0, "created": 0, "deduplicated": 0, "resolved": 0, "notifications": {}}
 
         # Index active advisories by (canonical_eco, lower_pkg) and by cve_id (for KEV / GLOBAL)
         by_pkg: dict[tuple[str, str], list[VulnerabilityAdvisory]] = {}
@@ -104,8 +105,8 @@ class MonitoringService:
             if eco and pkg:
                 by_pkg.setdefault((eco, pkg), []).append(adv)
 
-        if not by_pkg:
-            return {"matched": 0, "created": 0, "deduplicated": 0, "notifications": {}}
+        if not by_pkg and not is_full_match:
+            return {"matched": 0, "created": 0, "deduplicated": 0, "resolved": 0, "notifications": {}}
 
         proj_query = db.query(Project).filter(Project.archived_at.is_(None))
         if organization_id:
@@ -115,7 +116,17 @@ class MonitoringService:
         matched = 0
         created = 0
         deduplicated = 0
+        resolved = 0
         notif_counts: dict[str, int] = {}
+        is_full_match = advisories is None
+        inactive_adv_ids = set()
+        if is_full_match:
+            inactive_rows = (
+                db.query(VulnerabilityAdvisory.source_advisory_id)
+                .filter(VulnerabilityAdvisory.advisory_status.in_(("WITHDRAWN", "REJECTED")))
+                .all()
+            )
+            inactive_adv_ids = {r[0] for r in inactive_rows if r[0]}
 
         for proj in active_projects:
             if proj.organization_id not in fix_notify_cache:
@@ -141,6 +152,7 @@ class MonitoringService:
                 .filter(Component.scan_id == latest_scan.id, Component.scope != "root")
                 .all()
             )
+            current_purls = {c.purl for c in comps if c.purl}
             for comp in comps:
                 eco = canonicalize_ecosystem(comp.ecosystem or "")
                 pkg = (comp.name or "").strip().lower()
@@ -239,10 +251,45 @@ class MonitoringService:
                         db.rollback()
                         deduplicated += 1
 
+            # Auto-resolve OPEN alerts when the affected component was removed/upgraded in a newer COMPLETED scan
+            # or when its source advisory is WITHDRAWN/REJECTED (P0-07).
+            if is_full_match:
+                open_alerts = (
+                    db.query(Alert)
+                    .filter(Alert.project_id == proj.id, Alert.status == "OPEN")
+                    .all()
+                )
+                for oa in open_alerts:
+                    reason = None
+                    if oa.advisory_id and oa.advisory_id in inactive_adv_ids:
+                        reason = "advisory_withdrawn_or_rejected"
+                    elif oa.component_purl and oa.component_purl not in current_purls and oa.scan_id != latest_scan.id:
+                        reason = "component_updated_or_removed_in_latest_scan"
+                    if reason:
+                        oa.status = "RESOLVED"
+                        oa.updated_at = utc_now()
+                        db.commit()
+                        resolved += 1
+                        repo.save_audit_event(
+                            db,
+                            "advisory_alert_auto_resolved",
+                            "alert",
+                            oa.id,
+                            {
+                                "project_id": proj.id,
+                                "latest_scan_id": latest_scan.id,
+                                "previous_scan_id": oa.scan_id,
+                                "component_purl": oa.component_purl,
+                                "reason": reason,
+                            },
+                            org_id=proj.organization_id,
+                        )
+
         return {
             "matched": matched,
             "created": created,
             "deduplicated": deduplicated,
+            "resolved": resolved,
             "notifications": notif_counts,
         }
 
